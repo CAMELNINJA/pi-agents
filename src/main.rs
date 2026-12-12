@@ -8,6 +8,7 @@ mod rex;
 mod runner;
 mod security;
 mod server;
+mod wfserve;
 mod workflow;
 mod worktree;
 

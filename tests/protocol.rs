@@ -21,6 +21,10 @@ if [ -n "$sid" ] && [ -n "$dir" ]; then echo '{"type":"session","id":"'"$sid"'"}
 echo '{"type":"tool_execution_start","toolName":"read","args":{"path":"src/lib.rs"}}'
 case "$last" in *SLEEP*) sleep 30 ;; esac
 case "$last" in *FAIL*) echo "boom" >&2; exit 3 ;; esac
+case "$last" in *JSONREPLY*)
+  printf '%s\n' '{"type":"message_end","message":{"role":"assistant","model":"fake-model","stopReason":"stop","usage":{"input":3,"output":2,"cost":{"total":0.001}},"content":[{"type":"text","text":"found\n```json\n{\"findings\":[\"a\",\"b\"]}\n```"}]}}'
+  exit 0 ;;
+esac
 safe=$(printf '%s' "$last" | tr -d '"\\' | tr '\n' ' ' | cut -c1-60)
 echo '{"type":"message_end","message":{"role":"assistant","model":"fake-model","stopReason":"stop","usage":{"input":3,"output":2,"cost":{"total":0.001}},"content":[{"type":"text","text":"report for: '"$safe"'"}]}}'
 "#;
@@ -318,4 +322,155 @@ fn closing_stdin_stops_running_agents() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+
+fn write_workflow(root: &Path, file: &str, yaml: &str) {
+    let dir = root.join("agent/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), yaml).unwrap();
+}
+
+fn wf_done(s: &mut Server, run: &str) -> Value {
+    let run = run.to_string();
+    s.wait_for(move |v| v["event"] == "workflow_done" && v["run"] == run.as_str())
+}
+
+#[test]
+fn workflow_parallel_schema_foreach_loop() {
+    let (root, project) = setup();
+    let flag = project.join("gate-ok");
+    write_workflow(
+        root.path(),
+        "t.yaml",
+        &format!(
+            r#"
+name: t
+description: test flow
+inputs: {{ topic: {{ default: "the code" }} }}
+steps:
+  - id: scan
+    parallel:
+      - id: find
+        agent: explore
+        prompt: "JSONREPLY about {{{{ inputs.topic }}}}"
+        schema: {{ type: object, required: [findings], properties: {{ findings: {{ type: array }} }} }}
+      - id: sh
+        run: "printf from-shell"
+  - id: each
+    foreach: "{{{{ steps.scan.find.json.findings }}}}"
+    step: {{ id: one, prompt: "item {{{{ item }}}}" }}
+  - id: fix
+    prompt: "fix things"
+    loop:
+      max: 3
+      until: {{ run: "test -f {flag} || (touch {flag}; echo not-yet; exit 1)" }}
+output: "{{{{ steps.scan.sh.output }}}} | {{{{ steps.each.items.1.output }}}} | {{{{ steps.fix.output }}}}"
+"#,
+            flag = flag.display()
+        ),
+    );
+    write_workflow(root.path(), "broken.yaml", "name: [");
+    let mut s = Server::start(root.path());
+    init(&mut s, root.path(), &project);
+
+    let list = s.call("list_workflows", json!({})).unwrap();
+    assert_eq!(list["workflows"][0]["name"], "t");
+    assert_eq!(list["workflows"][0]["inputs"][0]["name"], "topic");
+    assert_eq!(list["broken"].as_array().unwrap().len(), 1);
+
+    let err = s.call("run_workflow", json!({"name": "nope"})).unwrap_err();
+    assert!(err.contains("no workflow named"), "{err}");
+    let err = s
+        .call("run_workflow", json!({"name": "t", "inputs": {"bogus": 1}}))
+        .unwrap_err();
+    assert!(err.contains("unknown input"), "{err}");
+
+    let r = s.call("run_workflow", json!({"name": "t"})).unwrap();
+    let run = r["runId"].as_str().unwrap().to_string();
+    let done = wf_done(&mut s, &run);
+    assert_eq!(done["status"], "done", "{done}");
+    let out = done["output"].as_str().unwrap();
+    assert!(out.starts_with("from-shell | report for: item b | report for: The check is not met yet"), "{out}");
+    // 1 find + 2 items + fix + 1 loop follow-up, 0.001 each.
+    assert!((done["cost"].as_f64().unwrap() - 0.005).abs() < 1e-9, "{done}");
+
+    // Internal agents do not emit `done` events for the shim.
+    assert!(!s.stash.iter().any(|v| v["event"] == "done"));
+    let progress: Vec<String> = s
+        .stash
+        .iter()
+        .filter(|v| v["event"] == "workflow_progress" && v["status"] == "ok")
+        .map(|v| v["step"].as_str().unwrap().to_string())
+        .collect();
+    for step in ["scan.find", "scan.sh", "scan", "each[0]", "each[1]", "each", "fix"] {
+        assert!(progress.iter().any(|p| p == step), "no ok progress for {step}: {progress:?}");
+    }
+
+    let st = s.call("workflow_status", json!({"runId": run})).unwrap();
+    assert_eq!(st["run"]["status"], "done");
+    let all = s.call("workflow_status", json!({})).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn workflow_budget_and_resume() {
+    let (root, project) = setup();
+    write_workflow(
+        root.path(),
+        "b.yaml",
+        "name: b\nbudget: { max_usd: 0.0005 }\nsteps:\n  - id: one\n    prompt: first\n  - id: two\n    prompt: second\n",
+    );
+    write_workflow(
+        root.path(),
+        "r.yaml",
+        "name: r\nsteps:\n  - id: one\n    prompt: first\n  - id: gate\n    run: \"test -f ok-file\"\n",
+    );
+    let mut s = Server::start(root.path());
+    init(&mut s, root.path(), &project);
+
+    let run = s.call("run_workflow", json!({"name": "b"})).unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = wf_done(&mut s, &run);
+    assert_eq!(done["status"], "budget_exhausted", "{done}");
+    assert!(done["output"].as_str().unwrap().contains(&format!("resume={run}")));
+
+    let run = s.call("run_workflow", json!({"name": "r"})).unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = wf_done(&mut s, &run);
+    assert_eq!(done["status"], "failed", "{done}");
+    let calls_before = std::fs::read_to_string(root.path().join("args.log"))
+        .unwrap()
+        .matches("--mode")
+        .count();
+
+    std::fs::write(project.join("ok-file"), "").unwrap();
+    let run2 = s.call("run_workflow", json!({"resume": run})).unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = wf_done(&mut s, &run2);
+    assert_eq!(done["status"], "done", "{done}");
+    let calls_after = std::fs::read_to_string(root.path().join("args.log"))
+        .unwrap()
+        .matches("--mode")
+        .count();
+    assert_eq!(calls_before, calls_after, "resume must not rerun the finished agent step");
+    assert!(s
+        .stash
+        .iter()
+        .any(|v| v["event"] == "workflow_progress" && v["run"] == run2.as_str() && v["status"] == "reused"));
+
+    // A changed file refuses to resume.
+    write_workflow(
+        root.path(),
+        "r.yaml",
+        "name: r\nsteps:\n  - id: one\n    prompt: changed\n",
+    );
+    let err = s.call("run_workflow", json!({"resume": run})).unwrap_err();
+    assert!(err.contains("changed since run"), "{err}");
 }

@@ -8,6 +8,7 @@
     "pi-package",
     "pi",
     "agents",
+    "workflows",
     "subagents"
   ],
   "repository": {
@@ -26,6 +27,7 @@
   "files": [
     "extensions",
     "agents",
+    "workflows",
     "prompt.md",
     "install.sh",
     "README.md",

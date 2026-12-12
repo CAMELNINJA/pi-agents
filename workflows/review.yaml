@@ -1,0 +1,65 @@
+name: review
+description: Parallel code review of a change (bugs + security), then one verification pass that drops false positives.
+when_to_use: Before committing or opening a PR, when the user asks for a review of the current changes or a git range.
+inputs:
+  target:
+    description: What to review, e.g. "git diff HEAD", "git diff main...HEAD", or a path
+    default: "git diff HEAD"
+  focus:
+    description: Optional extra focus for the reviewers
+    default: ""
+concurrency: 3
+steps:
+  - id: scan
+    parallel:
+      - id: bugs
+        agent: reviewer
+        prompt: |
+          Review the change shown by `{{ inputs.target }}` for correctness bugs, broken edge cases and missing error handling.
+          {{ inputs.focus }}
+          Report only concrete problems you can point to in the code.
+        schema:
+          type: object
+          required: [findings]
+          properties:
+            findings:
+              type: array
+              maxItems: 15
+              items:
+                type: object
+                required: [file, line, severity, problem]
+                properties:
+                  file: { type: string }
+                  line: { type: integer }
+                  severity: { enum: [high, medium, low] }
+                  problem: { type: string }
+                  fix: { type: string }
+      - id: security
+        agent: reviewer
+        prompt: |
+          Review the change shown by `{{ inputs.target }}` only for security problems: injection, path traversal,
+          secrets in code or logs, unsafe deserialization, missing authorization, unsafe defaults.
+          {{ inputs.focus }}
+        schema:
+          type: object
+          required: [findings]
+          properties:
+            findings:
+              type: array
+              maxItems: 10
+              items:
+                type: object
+                required: [file, line, severity, problem]
+  - id: verify
+    agent: reviewer
+    prompt: |
+      Two reviewers looked at `{{ inputs.target }}` and reported these candidate findings:
+
+      Bugs: {{ steps.scan.bugs.json.findings }}
+
+      Security: {{ steps.scan.security.json.findings }}
+
+      Check each one against the actual code. Drop anything that is wrong, speculative or a duplicate.
+      Answer with a short prioritized markdown list: severity, file:line, the problem, and the suggested fix.
+      If nothing survives, say so in one line.
+output: "{{ steps.verify.output }}"

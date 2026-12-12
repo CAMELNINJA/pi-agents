@@ -18,6 +18,7 @@ import { Type } from "typebox";
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROMPT_PATH = path.join(PKG_DIR, "prompt.md");
 const BUNDLED_AGENTS = path.join(PKG_DIR, "agents");
+const BUNDLED_WORKFLOWS = path.join(PKG_DIR, "workflows");
 const MESSAGE_TYPE = "pi-agents";
 
 type Json = any;
@@ -75,6 +76,17 @@ interface DoneEvent {
   footer: string;
 }
 
+interface WorkflowDoneEvent {
+  event: "workflow_done";
+  run: string;
+  workflow: string;
+  status: "done" | "failed" | "stopped" | "budget_exhausted";
+  output: string;
+  error?: string;
+  cost: number;
+  footer: string;
+}
+
 interface Waiter {
   onProgress: (ev: Json) => void;
   resolve: (ev: DoneEvent) => void;
@@ -85,14 +97,19 @@ class Core {
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
   private waiters = new Map<string, Waiter>();
+  private runWaiters = new Map<string, { onProgress: (ev: Json) => void; resolve: (ev: WorkflowDoneEvent) => void }>();
+  private finishedRuns = new Map<string, WorkflowDoneEvent>();
+  private backgroundRuns = new Set<string>();
   private finished = new Map<string, DoneEvent>();
   private background = new Set<string>();
   private stderr = "";
   agents: Json[] = [];
+  workflows: Json[] = [];
 
   constructor(
     private binary: string,
     private onBackgroundDone: (ev: DoneEvent) => void,
+    private onBackgroundRunDone: (ev: WorkflowDoneEvent) => void,
   ) {}
 
   start() {
@@ -111,6 +128,10 @@ class Core {
         w.resolve({ event: "done", agent, status: "failed", agentType: "?", description: "", report: err.message, footer: agent });
       }
       this.waiters.clear();
+      for (const [run, w] of this.runWaiters) {
+        w.resolve({ event: "workflow_done", run, workflow: "?", status: "failed", output: err.message, cost: 0, footer: run });
+      }
+      this.runWaiters.clear();
     });
     proc.on("error", () => {});
   }
@@ -128,6 +149,23 @@ class Core {
     }
     if (msg.event === "progress") {
       this.waiters.get(msg.agent)?.onProgress(msg);
+      return;
+    }
+    if (msg.event === "workflow_progress") {
+      this.runWaiters.get(msg.run)?.onProgress(msg);
+      return;
+    }
+    if (msg.event === "workflow_done") {
+      const ev = msg as WorkflowDoneEvent;
+      const waiter = this.runWaiters.get(ev.run);
+      if (waiter) {
+        this.runWaiters.delete(ev.run);
+        waiter.resolve(ev);
+      } else if (this.backgroundRuns.delete(ev.run)) {
+        this.onBackgroundRunDone(ev);
+      } else {
+        this.finishedRuns.set(ev.run, ev);
+      }
       return;
     }
     if (msg.event === "done") {
@@ -167,6 +205,34 @@ class Core {
       return Promise.resolve(early);
     }
     return new Promise((resolve) => this.waiters.set(agent, { onProgress, resolve }));
+  }
+
+  waitRun(run: string, onProgress: (ev: Json) => void): Promise<WorkflowDoneEvent> {
+    const early = this.finishedRuns.get(run);
+    if (early) {
+      this.finishedRuns.delete(run);
+      return Promise.resolve(early);
+    }
+    return new Promise((resolve) => this.runWaiters.set(run, { onProgress, resolve }));
+  }
+
+  detachRun(run: string) {
+    const early = this.finishedRuns.get(run);
+    if (early) {
+      this.finishedRuns.delete(run);
+      this.onBackgroundRunDone(early);
+    } else {
+      this.backgroundRuns.add(run);
+    }
+  }
+
+  async refreshWorkflows() {
+    try {
+      const res = await this.call("list_workflows", {});
+      this.workflows = res.workflows ?? [];
+    } catch {
+      this.workflows = [];
+    }
   }
 
   detach(agent: string) {
@@ -218,6 +284,35 @@ function forkPoint(ctx: Json, toolCallId: string): { sessionFile: string; leafId
   return { sessionFile, leafId: sm.getLeafId?.() ?? undefined };
 }
 
+function runResultText(ev: WorkflowDoneEvent): string {
+  const head = ev.status === "done" ? "" : `[workflow ${ev.status}]\n`;
+  return `${head}${ev.output}\n\n— ${ev.footer}`;
+}
+
+/** `k=v k2="two words"` → {k: "v", k2: "two words"}; a bare first word is the name. */
+function parseWorkflowArgs(args: string): { name: string; inputs: Record<string, string> } {
+  const tokens = (args ?? "").match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  const inputs: Record<string, string> = {};
+  let name = "";
+  for (const t of tokens) {
+    const eq = t.indexOf("=");
+    if (eq > 0) inputs[t.slice(0, eq)] = t.slice(eq + 1).replace(/^"(.*)"$/, "$1");
+    else if (!name) name = t;
+  }
+  return { name, inputs };
+}
+
+function workflowRoster(workflows: Json[]): string {
+  if (!workflows.length) return "";
+  const lines = workflows.map((w: Json) => {
+    const inputs = (w.inputs ?? [])
+      .map((i: Json) => `${i.name}${i.required ? "*" : ""}${i.description ? ` (${i.description})` : ""}`)
+      .join(", ");
+    return `- ${w.name}: ${w.description}${w.whenToUse ? ` Use when: ${w.whenToUse}` : ""}${inputs ? ` Inputs: ${inputs}` : ""}`;
+  });
+  return `\n\nAvailable workflows (run with the \`workflow\` tool; * = required input):\n${lines.join("\n")}`;
+}
+
 function progressLine(agentType: string, calls: number, last?: string): string {
   return `${agentType} running · ${calls} tool call${calls === 1 ? "" : "s"}${last ? ` · ${last}` : ""}`;
 }
@@ -247,6 +342,18 @@ export default function (pi: ExtensionAPI) {
     );
   };
 
+  const deliverRun = (ev: WorkflowDoneEvent) => {
+    pi.sendMessage(
+      {
+        customType: MESSAGE_TYPE,
+        content: `Background workflow ${ev.run} (${ev.workflow}) finished: ${ev.status}.\n\n${runResultText(ev)}`,
+        display: true,
+        details: { run: ev.run, status: ev.status },
+      },
+      { deliverAs: "followUp", triggerTurn: true },
+    );
+  };
+
   const ensureCore = (): Core => {
     if (core?.alive) return core;
     throw new Error(INSTALL_HINT);
@@ -260,12 +367,13 @@ export default function (pi: ExtensionAPI) {
       ctx.ui?.notify?.(INSTALL_HINT, "warning");
       return;
     }
-    const c = new Core(binary, deliver);
+    const c = new Core(binary, deliver, deliverRun);
     c.start();
     try {
       const info = await c.call("init", {
         piCommand: piCommand(),
         bundledAgentsDir: BUNDLED_AGENTS,
+        bundledWorkflowsDir: BUNDLED_WORKFLOWS,
         parentSessionId: ctx.sessionManager.getSessionId(),
         projectCwd: ctx.cwd,
         projectTrusted: !!ctx.isProjectTrusted?.(),
@@ -274,6 +382,7 @@ export default function (pi: ExtensionAPI) {
         parentThinking: pi.getThinkingLevel?.() ?? ctx.thinkingLevel,
       });
       c.agents = info.agents ?? [];
+      await c.refreshWorkflows();
       core = c;
     } catch (err: Json) {
       c.stop();
@@ -297,7 +406,10 @@ export default function (pi: ExtensionAPI) {
       .map((a: Json) => `- ${a.name}${a.model ? ` (${a.provider ? `${a.provider}/` : ""}${a.model})` : ""}: ${a.description}`)
       .join("\n");
     void ctx;
-    return { systemPrompt: `${event.systemPrompt}\n\n${prompt}\n\nAvailable subagent_type values:\n${roster}` };
+    await core.refreshWorkflows();
+    return {
+      systemPrompt: `${event.systemPrompt}\n\n${prompt}\n\nAvailable subagent_type values:\n${roster}${workflowRoster(core.workflows)}`,
+    };
   });
 
   pi.registerTool({
@@ -401,6 +513,88 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId: string, params: Json) {
       const res = await ensureCore().call("stop", { id: params.id });
       return text(`Stopping agent ${res.id}.`);
+    },
+  });
+
+  const runWorkflow = async (
+    c: Core,
+    params: { name?: string; inputs?: Json; resume?: string; background?: boolean },
+    signal: AbortSignal | undefined,
+    onUpdate: Json,
+  ) => {
+    const started = await c.call("run_workflow", { name: params.name, inputs: params.inputs, resume: params.resume });
+    const run: string = started.runId;
+    if (params.background) {
+      c.detachRun(run);
+      return text(`Started workflow ${started.workflow} as ${run} in the background. Its result will arrive as a message; do not poll for it.`, { run });
+    }
+    const onAbort = () => void c.call("workflow_stop", { runId: run }).catch(() => {});
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = new Set<string>();
+    try {
+      const ev = await c.waitRun(run, (p) => {
+        if (p.status === "ok" || p.status === "failed" || p.status === "skipped" || p.status === "reused") done.add(p.step);
+        const label = p.status === "iteration" ? `${p.step} iteration ${p.iteration}` : `${p.step} ${p.status}`;
+        onUpdate?.(text(`workflow ${started.workflow} · ${done.size} step(s) finished · ${label} · $${Number(p.cost ?? 0).toFixed(4)}`, { run }));
+      });
+      return { ...text(runResultText(ev), { run, status: ev.status }), isError: ev.status !== "done" };
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  };
+
+  pi.registerTool({
+    name: "workflow",
+    label: "Workflow",
+    description:
+      "Run a named multi-step workflow (YAML) in the pi-agents core. All intermediate agent reports and command output stay out of your context; " +
+      "only the workflow's final output comes back. See 'Available workflows' in the system prompt for names and inputs. " +
+      "background: true returns immediately and the result arrives as a message. resume: <run id> continues a failed or stopped run, reusing finished steps.",
+    promptSnippet: "workflow: run a named multi-step workflow; only its final output enters your context.",
+    parameters: Type.Object({
+      name: Type.Optional(Type.String({ description: "Workflow name (optional with resume)" })),
+      inputs: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "Workflow inputs by name" })),
+      background: Type.Optional(Type.Boolean({ description: "Return at once; result arrives as a message" })),
+      resume: Type.Optional(Type.String({ description: "Run id to resume" })),
+    }),
+    async execute(_toolCallId: string, params: Json, signal: AbortSignal | undefined, onUpdate: Json) {
+      return runWorkflow(ensureCore(), params, signal, onUpdate);
+    },
+  });
+
+  pi.registerCommand("workflow", {
+    description: "Run a workflow: /workflow <name> [key=value ...]  (or /workflow resume <run-id>)",
+    handler: async (args: string, ctx: Json) => {
+      try {
+        const c = ensureCore();
+        const { name, inputs } = parseWorkflowArgs(args);
+        if (!name) return ctx.ui.notify("usage: /workflow <name> [key=value ...]; /workflows lists them", "info");
+        const resumeId = name === "resume" ? (args ?? "").trim().split(/\s+/)[1] : undefined;
+        const res = await runWorkflow(c, resumeId ? { resume: resumeId, background: true } : { name, inputs, background: true }, undefined, undefined);
+        ctx.ui.notify(res.content[0].text, "info");
+      } catch (err: Json) {
+        ctx.ui.notify(err?.message ?? String(err), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("workflows", {
+    description: "List workflows and this session's recent workflow runs",
+    handler: async (_args: string, ctx: Json) => {
+      try {
+        const c = ensureCore();
+        const list = await c.call("list_workflows", {});
+        const runs: Json[] = await c.call("workflow_status", {});
+        const lines = (list.workflows ?? []).map((w: Json) => `${w.name.padEnd(20)} [${w.source}] ${w.description}`);
+        for (const b of list.broken ?? []) lines.push(`✗ ${b.path}: ${b.error}`);
+        if (runs.length) {
+          lines.push("", "Recent runs:");
+          for (const r of runs) lines.push(`${r.runId}  ${String(r.status).padEnd(16)} ${r.workflow}  $${Number(r.cost ?? 0).toFixed(4)}`);
+        }
+        ctx.ui.notify(lines.length ? lines.join("\n") : "no workflows found", "info");
+      } catch (err: Json) {
+        ctx.ui.notify(err?.message ?? String(err), "error");
+      }
     },
   });
 

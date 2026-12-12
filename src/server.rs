@@ -39,6 +39,8 @@ pub struct Init {
     pub pi_command: Vec<String>,
     #[serde(default)]
     pub bundled_agents_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub bundled_workflows_dir: Option<PathBuf>,
     pub parent_session_id: String,
     pub project_cwd: PathBuf,
     #[serde(default)]
@@ -115,13 +117,15 @@ struct IdParams {
 }
 
 pub(crate) struct Shared {
-    out: mpsc::UnboundedSender<Value>,
-    config: Config,
+    pub(crate) out: mpsc::UnboundedSender<Value>,
+    pub(crate) config: Config,
     init: Mutex<Option<Init>>,
     running: Mutex<HashMap<String, watch::Sender<bool>>>,
     sem: Arc<Semaphore>,
     panes: tokio::sync::Mutex<rex::Panes>,
     self_exe: PathBuf,
+    /// Live workflow runs by run id.
+    pub(crate) workflows: Mutex<HashMap<String, Arc<crate::workflow::engine::Ctl>>>,
 }
 
 impl Usage {
@@ -135,11 +139,11 @@ impl Usage {
     }
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
-fn cap(text: &str, max: usize, id: &str) -> String {
+pub(crate) fn cap(text: &str, max: usize, id: &str) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -323,6 +327,19 @@ impl Shared {
                 let p: IdParams = serde_json::from_value(params)?;
                 self.stop(p.id.as_deref().ok_or_else(|| anyhow!("id is required"))?)
             }
+            "list_workflows" => self.list_workflows(),
+            "run_workflow" => {
+                self.run_workflow(
+                    serde_json::from_value(params).context("invalid run_workflow params")?,
+                )
+                .await
+            }
+            "workflow_status" => self.workflow_status(
+                serde_json::from_value(params).context("invalid workflow_status params")?,
+            ),
+            "workflow_stop" => self.workflow_stop(
+                serde_json::from_value(params).context("invalid workflow_stop params")?,
+            ),
             other => bail!("unknown method: {other}"),
         }
     }
@@ -866,6 +883,9 @@ impl Shared {
     }
 
     fn stop_all(&self) {
+        for ctl in self.workflows.lock().unwrap().values() {
+            ctl.cancel();
+        }
         for tx in self.running.lock().unwrap().values() {
             let _ = tx.send(true);
         }
@@ -898,6 +918,7 @@ pub async fn serve() -> Result<()> {
         running: Mutex::new(HashMap::new()),
         panes: tokio::sync::Mutex::new(rex::Panes::default()),
         self_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pi-agents")),
+        workflows: Mutex::new(HashMap::new()),
     });
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();

@@ -1,0 +1,37 @@
+name: fix-until-green
+description: An implementor makes a change, then the check command runs; on failure the same agent gets the output and tries again (up to 4 rounds).
+when_to_use: A well-scoped fix or feature with a command that proves it works (tests, lint, build), when you do not need to watch every step.
+inputs:
+  task:
+    description: What to change, with files and acceptance criteria
+    required: true
+  check:
+    description: Shell command that must exit 0, e.g. "cargo test" or "make lint test"
+    required: true
+budget:
+  max_usd: 2.0
+steps:
+  - id: fix
+    agent: implementor
+    prompt: |
+      {{ inputs.task }}
+
+      When you are done, run `{{ inputs.check }}` yourself and make sure it passes.
+      Do not commit. Report what you changed (files) and the check result.
+    loop:
+      max: 4
+      until: { run: "{{ inputs.check }}" }
+      feedback: |
+        `{{ inputs.check }}` still fails (round {{ loop.iteration }} of {{ loop.max }}):
+
+        {{ until.output }}
+
+        Fix the cause (not the test), run the check again, then report.
+  - id: diff
+    run: "git diff --stat"
+    continue_on_error: true
+output: |
+  {{ steps.fix.output }}
+
+  Changed files:
+  {{ steps.diff.output }}

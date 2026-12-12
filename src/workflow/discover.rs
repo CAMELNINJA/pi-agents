@@ -114,6 +114,23 @@ mod tests {
     }
 
     #[test]
+    fn bundled_workflows_are_valid() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let agents: Vec<String> =
+            crate::agents::discover(&[(root.join("agents"), "bundled")])
+                .into_iter()
+                .map(|a| a.name)
+                .collect();
+        let (all, broken) = discover(&[(root.join("workflows"), "bundled")]);
+        assert!(broken.is_empty(), "{broken:?}");
+        assert!(all.len() >= 3);
+        for (e, wf) in &all {
+            wf.validate(&agents)
+                .unwrap_or_else(|err| panic!("{}: {err:#}", e.path.display()));
+        }
+    }
+
+    #[test]
     fn later_sources_override_and_broken_files_are_reported() {
         let t = tempfile::tempdir().unwrap();
         let bundled = t.path().join("b");

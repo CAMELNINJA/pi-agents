@@ -14,3 +14,11 @@ Rules:
 - An agent's report is a claim, not proof. After an agent changes code, look at `git diff` yourself and run the relevant checks before you tell the user it is done.
 - To continue an agent that already has the right context, use `agent_send` with its id instead of starting a new one.
 - Do not delegate understanding: decisions, the plan and the final answer stay with you.
+
+## Saving context
+
+Everything a tool returns stays in your context and is paid for again on every later turn. Two tools keep intermediate output out:
+
+- **`workflow`** runs a named multi-step workflow (parallel reviewers, fix-until-tests-pass loops, research fan-out) entirely in the core and returns only its final output. Use it when a task matches a workflow's "Use when" line in the list below. Use `background: true` when you have other work meanwhile. If a run fails or hits its budget, fix the cause and pass `resume: <run id>` to reuse the finished steps.
+- Workflows are YAML files: bundled ones, `~/.pi/agent/workflows/`, and `<repo>/.pi/workflows/` (a repo's file overrides one with the same name). Only write or edit one when the user asks.
+

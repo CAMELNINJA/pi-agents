@@ -1,0 +1,40 @@
+name: research
+description: Split a codebase question into sub-questions, answer each with a cheap explore agent in parallel, and return one synthesized answer.
+when_to_use: A broad question about how this codebase works that would otherwise need many reads and greps.
+inputs:
+  question:
+    description: The question to answer about this codebase
+    required: true
+concurrency: 4
+steps:
+  - id: plan
+    agent: explore
+    prompt: |
+      Question about this codebase: {{ inputs.question }}
+      Take a quick look at the repository layout, then split the question into 2-5 independent sub-questions
+      that can each be answered by reading a few files. Include likely file paths in each sub-question.
+    schema:
+      type: object
+      required: [questions]
+      properties:
+        questions: { type: array, minItems: 1, maxItems: 5, items: { type: string } }
+  - id: dig
+    foreach: "{{ steps.plan.json.questions }}"
+    as: q
+    limit: 5
+    step:
+      id: answer
+      agent: explore
+      prompt: |
+        Overall question: {{ inputs.question }}
+        Your part: {{ q }}
+        Answer your part with file:line references. Be concise.
+  - id: synth
+    agent: explore
+    prompt: |
+      Combine these findings into one answer to: {{ inputs.question }}
+
+      {{ steps.dig.output }}
+
+      Keep the file:line references. Say what is still unclear.
+output: "{{ steps.synth.output }}"
