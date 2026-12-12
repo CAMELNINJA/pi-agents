@@ -165,7 +165,7 @@ pub fn load_all_in(root: &Path) -> Vec<(Record, PathBuf)> {
             }
         }
     }
-    out.sort_by(|a, b| b.0.started_at.cmp(&a.0.started_at));
+    out.sort_by_key(|r| std::cmp::Reverse(r.0.started_at));
     out
 }
 

@@ -92,7 +92,7 @@ pub fn list_in(dir: &Path) -> Vec<RunState> {
         })
         .filter_map(|p| serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok())
         .collect();
-    out.sort_by(|a: &RunState, b| b.started_at.cmp(&a.started_at));
+    out.sort_by_key(|r: &RunState| std::cmp::Reverse(r.started_at));
     out
 }
 
