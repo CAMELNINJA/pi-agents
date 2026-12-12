@@ -10,6 +10,7 @@ mod rex;
 mod runner;
 mod security;
 mod server;
+mod stats;
 mod wfserve;
 mod workflow;
 mod worktree;
@@ -37,6 +38,20 @@ enum Command {
         /// Show every recorded agent, not just the latest 20.
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Token and cost totals, grouped by agent type, model, workflow, run or day.
+    Stats {
+        /// Group by these, comma-separated (e.g. `--by workflow,model`).
+        #[arg(long, value_enum, value_delimiter = ',', default_value = "type")]
+        by: Vec<stats::Dim>,
+        /// Only agents started within this period: 30m, 24h, 7d, 2w.
+        #[arg(long)]
+        since: Option<String>,
+        /// Show at most this many groups.
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -104,6 +119,12 @@ async fn main() {
     let result = match cli.command {
         Command::Serve { .. } => server::serve().await,
         Command::Ls { all, json } => cli::ls(all, json),
+        Command::Stats {
+            by,
+            since,
+            limit,
+            json,
+        } => stats::run(&by, since.as_deref(), limit, json),
         Command::Logs { id } => cli::logs(&id),
         Command::Tail { id, linger, dir } => {
             tokio::task::spawn_blocking(move || cli::tail(&id, linger, dir))

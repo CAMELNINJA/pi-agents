@@ -440,6 +440,22 @@ output: "{{{{ steps.scan.sh.output }}}} | {{{{ steps.each.items.1.output }}}} | 
     assert_eq!(st["run"]["status"], "done");
     let all = s.call("workflow_status", json!({})).unwrap();
     assert_eq!(all.as_array().unwrap().len(), 1);
+
+    // Every agent the run started is tagged with it, and `stats` adds them up.
+    let stats = Command::new(env!("CARGO_BIN_EXE_pi-agents"))
+        .args(["stats", "--by", "workflow,run", "--json"])
+        .env("PI_AGENTS_STATE_DIR", root.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let rows: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["key"], json!(["t", run]));
+    assert_eq!(rows[0]["agents"], 4);
+    assert!(
+        (rows[0]["usage"]["cost"].as_f64().unwrap() - 0.005).abs() < 1e-9,
+        "{rows}"
+    );
 }
 
 #[test]

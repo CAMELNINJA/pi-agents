@@ -9,7 +9,7 @@
 use crate::agents::GENERAL_PURPOSE;
 use crate::config;
 use crate::memory;
-use crate::registry::Status;
+use crate::registry::{Origin, Status};
 use crate::server::{cap, new_id, with_memory, Init, RunHooks, Shared, SpawnParams};
 use crate::workflow::def::Workflow;
 use crate::workflow::discover::{self, Entry};
@@ -44,6 +44,7 @@ pub struct RunIdParams {
 struct SharedHost {
     s: Arc<Shared>,
     init: Init,
+    origin: Origin,
 }
 
 fn to_out(f: crate::server::Finished) -> AgentOut {
@@ -61,6 +62,7 @@ impl Host for SharedHost {
     fn run_agent(&self, req: AgentReq, tap: UsageTap) -> BoxFut<Result<AgentOut>> {
         let s = self.s.clone();
         let started = req.started.clone();
+        let origin = self.origin.clone();
         Box::pin(async move {
             let p = SpawnParams {
                 description: req.description,
@@ -75,6 +77,7 @@ impl Host for SharedHost {
             let hooks = RunHooks {
                 quiet: true,
                 usage_tap: Some(tap),
+                origin: Some(origin),
             };
             let (info, rx) = s.spawn_agent(p, hooks).await?;
             if let (Some(st), Some(id)) = (started, info["id"].as_str()) {
@@ -88,10 +91,12 @@ impl Host for SharedHost {
 
     fn resume_agent(&self, id: String, message: String, tap: UsageTap) -> BoxFut<Result<AgentOut>> {
         let s = self.s.clone();
+        let origin = self.origin.clone();
         Box::pin(async move {
             let hooks = RunHooks {
                 quiet: true,
                 usage_tap: Some(tap),
+                origin: Some(origin),
             };
             let (_, rx) = s.send_agent(&id, message, hooks).await?;
             Ok(to_out(
@@ -297,6 +302,10 @@ impl Shared {
         let host: Arc<dyn Host> = Arc::new(SharedHost {
             s: self.clone(),
             init: init.clone(),
+            origin: Origin {
+                workflow: wf.name.clone(),
+                run_id: run_id.clone(),
+            },
         });
         let ctl = Ctl::new(
             host.clone(),
@@ -443,6 +452,10 @@ impl Shared {
         let host: Arc<dyn Host> = Arc::new(SharedHost {
             s: self.clone(),
             init: init.clone(),
+            origin: Origin {
+                workflow: "code".into(),
+                run_id: run_id.clone(),
+            },
         });
         let ops = Arc::new(Ops::new(
             root,

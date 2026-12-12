@@ -102,6 +102,8 @@ pub(crate) struct RunHooks {
     /// Emit the `done` event to the shim (false for runs owned by the core itself).
     pub quiet: bool,
     pub usage_tap: Option<UsageTap>,
+    /// Workflow or code run that started the agent (recorded for `pi-agents stats`).
+    pub origin: Option<registry::Origin>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -642,6 +644,7 @@ impl Shared {
             error: None,
             pid: None,
             runs: 1,
+            origin: hooks.origin.clone(),
         };
         registry::save(&dir, &rec)?;
         let log = registry::log_path(&dir, &id);
@@ -1136,6 +1139,7 @@ mod tests {
             error: None,
             pid: Some(12345),
             runs: 1,
+            origin: None,
         };
         let line = status_line(&rec);
         assert!(line.contains("implementor"));
@@ -1167,6 +1171,7 @@ mod tests {
             error: None,
             pid: None,
             runs: 1,
+            origin: None,
         };
         let line = status_line(&rec);
         assert!(line.contains("explore"));
@@ -1210,6 +1215,7 @@ mod tests {
             error: None,
             pid: Some(12345),
             runs: 1,
+            origin: None,
         };
         let line = status_line(&rec);
         assert!(line.contains("wt: pi-agents/abc123"));
@@ -1251,6 +1257,7 @@ mod tests {
             error: None,
             pid: Some(12345),
             runs: 1,
+            origin: None,
         };
         let line = status_line(&rec);
         assert!(line.contains("implementor"));
@@ -1288,6 +1295,7 @@ mod tests {
             error: None,
             pid: None,
             runs: 1,
+            origin: None,
         };
         let line = status_line(&rec);
         assert!(line.contains("implementor"));

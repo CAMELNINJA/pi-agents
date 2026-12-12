@@ -52,6 +52,15 @@ pub struct WorktreeInfo {
     pub kept: bool,
 }
 
+/// What started an agent when it was not the main agent: a workflow run or a code-mode
+/// script (`workflow` is then `"code"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Origin {
+    pub workflow: String,
+    pub run_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -82,6 +91,8 @@ pub struct Record {
     pub pid: Option<u32>,
     #[serde(default)]
     pub runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 pub fn sanitize(id: &str) -> String {
@@ -237,6 +248,7 @@ mod tests {
             error: None,
             pid: None,
             runs: 1,
+            origin: None,
         }
     }
 

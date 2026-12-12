@@ -186,9 +186,12 @@ pi-agents tail <id>               # follow a running agent
 pi-agents stop <id>
 pi-agents review [--plan FILE] [-- leaf args]
 pi-agents memory search|list|show|save|forget   # see Memory
+pi-agents stats [--by type,model,workflow,run,day] [--since 7d] [--limit N] [--json]
 ```
 
 Ids can be shortened to any unique prefix.
+
+`stats` adds up tokens (input, output, cache read/write), turns and cost from the agent records and groups them by the `--by` keys, most expensive first (default `--by type`). Agents started by a workflow are tagged with the workflow name and run id, and agents started by code mode with `code`. Agents the main agent started directly show up as `direct`, and so do records written before this tagging existed. Cost is whatever pi reports for the model: a model pi has no price for shows tokens but `$0`.
 
 ## Configuration
 
