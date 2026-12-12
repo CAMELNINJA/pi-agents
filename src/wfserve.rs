@@ -1,4 +1,4 @@
-//! Protocol methods for workflows: `list_workflows`, `run_workflow`, `workflow_status`,
+//! Protocol methods for workflows and code mode (`code_run`, `code_stop`): `list_workflows`, `run_workflow`, `workflow_status`,
 //! `workflow_stop`, and the [`Host`] that lets the engine start agents through the
 //! normal spawn path (same agents, models, worktrees and Rex panes).
 //!
@@ -74,7 +74,9 @@ impl Host for SharedHost {
                 usage_tap: Some(tap),
             };
             let (_, rx) = s.spawn_agent(p, hooks).await?;
-            Ok(to_out(rx.await.context("agent task ended without a result")?))
+            Ok(to_out(
+                rx.await.context("agent task ended without a result")?,
+            ))
         })
     }
 
@@ -86,7 +88,9 @@ impl Host for SharedHost {
                 usage_tap: Some(tap),
             };
             let (_, rx) = s.send_agent(&id, message, hooks).await?;
-            Ok(to_out(rx.await.context("agent task ended without a result")?))
+            Ok(to_out(
+                rx.await.context("agent task ended without a result")?,
+            ))
         })
     }
 
@@ -166,10 +170,15 @@ impl Shared {
             return Ok(hit);
         }
         let mut msg = format!("no workflow named \"{name}\"");
-        if let Some(b) = broken.iter().find(|b| {
-            b.path.file_stem().and_then(|s| s.to_str()) == Some(name)
-        }) {
-            msg.push_str(&format!("; {} failed to load: {}", b.path.display(), b.error));
+        if let Some(b) = broken
+            .iter()
+            .find(|b| b.path.file_stem().and_then(|s| s.to_str()) == Some(name))
+        {
+            msg.push_str(&format!(
+                "; {} failed to load: {}",
+                b.path.display(),
+                b.error
+            ));
         }
         bail!(msg)
     }
@@ -251,7 +260,11 @@ impl Shared {
             s: self.clone(),
             init: init.clone(),
         });
-        let ctl = Ctl::new(host.clone(), wf.budget.as_ref().map(|b| b.max_usd), base_cost);
+        let ctl = Ctl::new(
+            host.clone(),
+            wf.budget.as_ref().map(|b| b.max_usd),
+            base_cost,
+        );
         self.workflows
             .lock()
             .unwrap()
@@ -295,7 +308,10 @@ impl Shared {
                 text = "(workflow produced no output)".into();
             }
             if !kept.is_empty() {
-                text.push_str(&format!("\n\nWorktrees kept for review:\n- {}", kept.join("\n- ")));
+                text.push_str(&format!(
+                    "\n\nWorktrees kept for review:\n- {}",
+                    kept.join("\n- ")
+                ));
             }
             if final_state.status != "done" {
                 text.push_str(&format!(
@@ -344,6 +360,68 @@ impl Shared {
             .cloned()
             .ok_or_else(|| anyhow!("workflow run {id} is not running"))?;
         ctl.cancel();
+        Ok(json!({ "runId": id, "stopping": true }))
+    }
+}
+
+impl Shared {
+    pub(crate) async fn code_run(
+        self: &Arc<Self>,
+        p: crate::codemode::CodeParams,
+    ) -> Result<Value> {
+        use crate::codemode::{self, Ops, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
+        use std::sync::atomic::AtomicBool;
+        let init = self.init()?;
+        if p.script.trim().is_empty() {
+            bail!("script must not be empty");
+        }
+        let root = init.project_cwd.canonicalize()?;
+        let cwd = crate::security::resolve_cwd(p.cwd.as_deref(), &init.project_cwd)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_id = p
+            .run_id
+            .clone()
+            .unwrap_or_else(|| format!("code-{}", &new_id()[..8]));
+        self.code_runs
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), cancel.clone());
+        let host: Arc<dyn Host> = Arc::new(SharedHost {
+            s: self.clone(),
+            init: init.clone(),
+        });
+        let ops = Arc::new(Ops::new(
+            root,
+            cwd,
+            Some(host),
+            tokio::runtime::Handle::current(),
+            self.config.code_exec,
+            cancel,
+        ));
+        let timeout = std::time::Duration::from_millis(
+            p.timeout_ms
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .clamp(100, MAX_TIMEOUT_MS),
+        );
+        let cap = self.config.code_output_cap_bytes;
+        let script = p.script;
+        let res = tokio::task::spawn_blocking(move || codemode::run(&script, ops, timeout, cap))
+            .await
+            .map_err(|e| anyhow!("code mode crashed: {e}"));
+        self.code_runs.lock().unwrap().remove(&run_id);
+        Ok(json!(res?))
+    }
+
+    pub(crate) fn code_stop(&self, p: RunIdParams) -> Result<Value> {
+        let id = p.run_id.ok_or_else(|| anyhow!("runId is required"))?;
+        let flag = self
+            .code_runs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| anyhow!("code run {id} is not running"))?;
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(json!({ "runId": id, "stopping": true }))
     }
 }

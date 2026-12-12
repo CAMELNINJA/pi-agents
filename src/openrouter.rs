@@ -76,7 +76,11 @@ impl OpenRouterBalance {
         if let Some(used) = self.credits_used {
             if let Some(limit) = self.credits_limit {
                 let remaining = limit - used;
-                let pct = if limit > 0.0 { (remaining / limit * 100.0).round() as u32 } else { 0 };
+                let pct = if limit > 0.0 {
+                    (remaining / limit * 100.0).round() as u32
+                } else {
+                    0
+                };
                 return Some(format!("OR: ${:.2} ({}%)", remaining, pct));
             }
         }
@@ -95,15 +99,37 @@ impl OpenRouterBalance {
             self.is_free_trial,
         ) {
             (Some(rem), Some(used), Some(lim), Some(free)) => {
-                let pct = if lim > 0.0 { (rem / lim * 100.0).round() as u32 } else { 0 };
-                format!("OpenRouter: ${:.2} remaining of ${:.2} ({}% left){} • ${:.2} used", rem, lim, pct, if free { " (free trial)" } else { "" }, used)
+                let pct = if lim > 0.0 {
+                    (rem / lim * 100.0).round() as u32
+                } else {
+                    0
+                };
+                format!(
+                    "OpenRouter: ${:.2} remaining of ${:.2} ({}% left){} • ${:.2} used",
+                    rem,
+                    lim,
+                    pct,
+                    if free { " (free trial)" } else { "" },
+                    used
+                )
             }
             (Some(rem), Some(used), Some(lim), None) => {
-                let pct = if lim > 0.0 { (rem / lim * 100.0).round() as u32 } else { 0 };
-                format!("OpenRouter: ${:.2} remaining of ${:.2} ({}% left) • ${:.2} used", rem, lim, pct, used)
+                let pct = if lim > 0.0 {
+                    (rem / lim * 100.0).round() as u32
+                } else {
+                    0
+                };
+                format!(
+                    "OpenRouter: ${:.2} remaining of ${:.2} ({}% left) • ${:.2} used",
+                    rem, lim, pct, used
+                )
             }
             (Some(rem), _, Some(lim), _) => {
-                let pct = if lim > 0.0 { (rem / lim * 100.0).round() as u32 } else { 0 };
+                let pct = if lim > 0.0 {
+                    (rem / lim * 100.0).round() as u32
+                } else {
+                    0
+                };
                 format!("OpenRouter: ${:.2} / ${:.2} ({}%)", rem, lim, pct)
             }
             (Some(rem), _, _, _) => format!("OpenRouter: ${:.2}", rem),

@@ -104,7 +104,14 @@ impl Ctl {
     }
 
     pub fn spent(&self) -> f64 {
-        self.base_cost + self.slots.lock().unwrap().iter().map(|s| s.cost).sum::<f64>()
+        self.base_cost
+            + self
+                .slots
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.cost)
+                .sum::<f64>()
     }
 
     fn open_slot(self: &Arc<Self>) -> (usize, UsageTap) {
@@ -388,7 +395,10 @@ impl Engine {
             out.insert("status".into(), "ok".into());
         } else {
             out.insert("status".into(), "failed".into());
-            out.insert("error".into(), format!("failed: {}", failed.join(", ")).into());
+            out.insert(
+                "error".into(),
+                format!("failed: {}", failed.join(", ")).into(),
+            );
         }
         Ok(Value::Object(out))
     }
@@ -420,8 +430,7 @@ impl Engine {
                 m.insert(name.clone(), item.clone());
                 m.insert("index".into(), json!(i));
             }
-            self.clone()
-                .exec(child.clone(), c, format!("{path}[{i}]"))
+            self.clone().exec(child.clone(), c, format!("{path}[{i}]"))
         });
         let mut results = Vec::new();
         let mut abort = None;
@@ -490,7 +499,11 @@ impl Engine {
                     res["loop_exhausted"] = json!(true);
                 } else {
                     res["status"] = "failed".into();
-                    res["error"] = format!("loop ended after {} iterations without meeting `until`", l.max).into();
+                    res["error"] = format!(
+                        "loop ended after {} iterations without meeting `until`",
+                        l.max
+                    )
+                    .into();
                 }
                 res["until_output"] = until_out.into();
                 return Ok(res);
@@ -500,7 +513,10 @@ impl Engine {
             self.progress(path, "iteration", json!({ "iteration": iteration }));
             let mut c = ctx.clone();
             if let Value::Object(m) = &mut c {
-                m.insert("until".into(), json!({"output": until_out, "exit_code": code}));
+                m.insert(
+                    "until".into(),
+                    json!({"output": until_out, "exit_code": code}),
+                );
                 m.insert("loop".into(), json!({"iteration": iteration, "max": l.max}));
                 m.insert("step".into(), res.clone());
             }
@@ -621,7 +637,12 @@ impl Engine {
         self.finish_agent(step, out).await
     }
 
-    async fn agent_followup(self: &Arc<Self>, step: &Step, id: &str, message: String) -> Result<Value> {
+    async fn agent_followup(
+        self: &Arc<Self>,
+        step: &Step,
+        id: &str,
+        message: String,
+    ) -> Result<Value> {
         let host = self.host.clone();
         let id = id.to_string();
         let out = self
@@ -659,14 +680,17 @@ impl Engine {
                 };
                 if attempt >= SCHEMA_REPAIRS {
                     res["status"] = "failed".into();
-                    res["error"] = format!("output does not match schema: {}", errors.join("; ")).into();
+                    res["error"] =
+                        format!("output does not match schema: {}", errors.join("; ")).into();
                     break;
                 }
                 attempt += 1;
                 let host = self.host.clone();
                 let id = out.id.clone();
                 let msg = schema::repair_message(&errors);
-                out = self.call(move |tap| host.resume_agent(id, msg, tap)).await?;
+                out = self
+                    .call(move |tap| host.resume_agent(id, msg, tap))
+                    .await?;
                 cost += out.cost;
                 if !out.ok {
                     res["status"] = "failed".into();
@@ -674,7 +698,8 @@ impl Engine {
                     break;
                 }
                 // Keep the original prose; the repair answer is usually only the block.
-                res["output"] = format!("{}\n\n{}", res["output"].as_str().unwrap_or(""), out.text).into();
+                res["output"] =
+                    format!("{}\n\n{}", res["output"].as_str().unwrap_or(""), out.text).into();
             }
         }
         res["cost"] = json!(cost);
@@ -779,18 +804,29 @@ mod tests {
             })
         }
 
-        fn reply(&self, prompt: String, tap: UsageTap, id: Option<String>) -> BoxFut<Result<AgentOut>> {
+        fn reply(
+            &self,
+            prompt: String,
+            tap: UsageTap,
+            id: Option<String>,
+        ) -> BoxFut<Result<AgentOut>> {
             self.prompts.lock().unwrap().push(prompt);
             let id = id.unwrap_or_else(|| format!("a{}", self.n.fetch_add(1, Ordering::SeqCst)));
-            let (ok, text, cost) = self
-                .replies
-                .lock()
-                .unwrap()
-                .pop()
-                .unwrap_or((true, "default".into(), 0.0));
+            let (ok, text, cost) =
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .unwrap_or((true, "default".into(), 0.0));
             let delay = self.delay_ms;
             Box::pin(async move {
-                let _ = tap.send((id.clone(), Usage { cost, ..Default::default() }));
+                let _ = tap.send((
+                    id.clone(),
+                    Usage {
+                        cost,
+                        ..Default::default()
+                    },
+                ));
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 Ok(AgentOut {
                     id,
@@ -808,7 +844,12 @@ mod tests {
         fn run_agent(&self, req: AgentReq, tap: UsageTap) -> BoxFut<Result<AgentOut>> {
             self.reply(req.prompt, tap, None)
         }
-        fn resume_agent(&self, id: String, message: String, tap: UsageTap) -> BoxFut<Result<AgentOut>> {
+        fn resume_agent(
+            &self,
+            id: String,
+            message: String,
+            tap: UsageTap,
+        ) -> BoxFut<Result<AgentOut>> {
             self.reply(message, tap, Some(id))
         }
         fn stop_agent(&self, id: &str) {
@@ -828,10 +869,17 @@ mod tests {
 
     async fn run_with(yaml: &str, host: Arc<FakeHost>, prior: Map<String, Value>) -> RunOutcome {
         let wf = def::parse(yaml).unwrap();
-        wf.validate(&["general-purpose".into(), "explore".into()]).unwrap();
+        wf.validate(&["general-purpose".into(), "explore".into()])
+            .unwrap();
         let inputs = wf.resolve_inputs(&Map::new()).unwrap();
         let ctl = Ctl::new(host.clone(), wf.budget.as_ref().map(|b| b.max_usd), 0.0);
-        let engine = Arc::new(Engine::new(host, ctl, "wf-test".into(), &wf, Arc::new(|_| {})));
+        let engine = Arc::new(Engine::new(
+            host,
+            ctl,
+            "wf-test".into(),
+            &wf,
+            Arc::new(|_| {}),
+        ));
         engine.run(&wf, inputs, prior, |_, _| {}).await
     }
 
@@ -844,7 +892,11 @@ mod tests {
         let t = tmp();
         let host = FakeHost::new(
             vec![
-                (true, "found\n```json\n{\"findings\": [\"x\", \"y\"]}\n```", 0.01),
+                (
+                    true,
+                    "found\n```json\n{\"findings\": [\"x\", \"y\"]}\n```",
+                    0.01,
+                ),
                 (true, "fix x", 0.0),
                 (true, "fix y", 0.0),
             ],
@@ -883,7 +935,11 @@ output: "{{ steps.scan.echo.output }} / {{ steps.each.items.1.output }}"
     async fn schema_repair_then_failure() {
         let t = tmp();
         let host = FakeHost::new(
-            vec![(true, "no json", 0.0), (true, "```json\n{}\n```", 0.0), (true, "```json\n{\"a\":1}\n```", 0.0)],
+            vec![
+                (true, "no json", 0.0),
+                (true, "```json\n{}\n```", 0.0),
+                (true, "```json\n{\"a\":1}\n```", 0.0),
+            ],
             t.path().into(),
         );
         let out = run(
@@ -895,7 +951,10 @@ output: "{{ steps.scan.echo.output }} / {{ steps.each.items.1.output }}"
         assert_eq!(out.steps["s"]["json"]["a"], 1);
         assert_eq!(host.prompts.lock().unwrap().len(), 3);
 
-        let host = FakeHost::new(vec![(true, "x", 0.0), (true, "y", 0.0), (true, "z", 0.0)], t.path().into());
+        let host = FakeHost::new(
+            vec![(true, "x", 0.0), (true, "y", 0.0), (true, "z", 0.0)],
+            t.path().into(),
+        );
         let out = run(
             "name: w\nsteps:\n  - id: s\n    prompt: p\n    schema: { type: object }\n",
             host,
@@ -909,7 +968,10 @@ output: "{{ steps.scan.echo.output }} / {{ steps.each.items.1.output }}"
     async fn loop_with_gate_and_feedback() {
         let t = tmp();
         let flag = t.path().join("ok");
-        let host = FakeHost::new(vec![(true, "try 1", 0.0), (true, "try 2", 0.0)], t.path().into());
+        let host = FakeHost::new(
+            vec![(true, "try 1", 0.0), (true, "try 2", 0.0)],
+            t.path().into(),
+        );
         // The gate passes once the flag file exists; create it during the 2nd try via
         // the gate command itself on its second evaluation.
         let yaml = format!(
@@ -930,7 +992,10 @@ steps:
         assert_eq!(out.steps["fix"]["iterations"], 2);
         assert_eq!(out.steps["fix"]["output"], "try 2");
         let prompts = host.prompts.lock().unwrap().clone();
-        assert!(prompts[1].contains("gate said: not yet") && prompts[1].contains("iter 2"), "{prompts:?}");
+        assert!(
+            prompts[1].contains("gate said: not yet") && prompts[1].contains("iter 2"),
+            "{prompts:?}"
+        );
     }
 
     #[tokio::test]
@@ -1005,7 +1070,10 @@ steps:
         )
         .await;
         assert_eq!(out.status, "done");
-        assert_eq!(host.prompts.lock().unwrap().clone(), vec!["after first".to_string()]);
+        assert_eq!(
+            host.prompts.lock().unwrap().clone(),
+            vec!["after first".to_string()]
+        );
     }
 
     #[tokio::test]

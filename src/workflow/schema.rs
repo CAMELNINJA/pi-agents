@@ -75,7 +75,10 @@ fn check(v: &Value, s: &Value, path: &str, errs: &mut Vec<String>) {
     }
     if let Some(Value::Array(options)) = s.get("enum") {
         if !options.contains(v) {
-            errs.push(format!("{path}: must be one of {}", Value::Array(options.clone())));
+            errs.push(format!(
+                "{path}: must be one of {}",
+                Value::Array(options.clone())
+            ));
         }
     }
     if let Value::Object(obj) = v {
@@ -136,11 +139,16 @@ mod tests {
                     "file": {"type": "string"}, "sev": {"enum": ["low", "high"]}}}}}
         });
         assert!(validate(&json!({"findings": [{"file": "a"}]}), &s).is_empty());
-        let e = validate(&json!({"findings": [{"sev": "mid"}, {"file": 1}, {"file": "x"}]}), &s);
+        let e = validate(
+            &json!({"findings": [{"sev": "mid"}, {"file": 1}, {"file": "x"}]}),
+            &s,
+        );
         assert!(e.iter().any(|m| m.contains("at most 2")));
         assert!(e.iter().any(|m| m.contains("missing required \"file\"")));
         assert!(e.iter().any(|m| m.contains("one of")));
-        assert!(e.iter().any(|m| m.contains("$.findings[1].file: expected string")));
+        assert!(e
+            .iter()
+            .any(|m| m.contains("$.findings[1].file: expected string")));
         assert_eq!(validate(&json!([]), &s), vec!["$: expected object"]);
     }
 }

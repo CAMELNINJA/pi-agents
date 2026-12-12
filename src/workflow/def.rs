@@ -14,7 +14,15 @@ pub const MAX_FOREACH: usize = 100;
 
 /// Result fields; a parallel child cannot use these as its id.
 const RESERVED: &[&str] = &[
-    "status", "output", "json", "items", "agent", "exit_code", "iterations", "error", "cost",
+    "status",
+    "output",
+    "json",
+    "items",
+    "agent",
+    "exit_code",
+    "iterations",
+    "error",
+    "cost",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,13 +215,16 @@ impl Workflow {
     /// Structural checks; `agents` are the subagent names that exist right now.
     pub fn validate(&self, agents: &[String]) -> Result<()> {
         if !valid_id(&self.name) {
-            bail!("workflow name \"{}\" must match [A-Za-z][A-Za-z0-9_-]{{0,39}}", self.name);
+            bail!(
+                "workflow name \"{}\" must match [A-Za-z][A-Za-z0-9_-]{{0,39}}",
+                self.name
+            );
         }
         if self.steps.is_empty() {
             bail!("workflow \"{}\" has no steps", self.name);
         }
         if let Some(b) = &self.budget {
-            if !(b.max_usd > 0.0) {
+            if b.max_usd.is_nan() || b.max_usd <= 0.0 {
                 bail!("budget.max_usd must be > 0");
             }
         }
@@ -252,7 +263,11 @@ impl Workflow {
                 bail!(
                     "unknown input \"{k}\" for workflow {}; inputs: {}",
                     self.name,
-                    if known.is_empty() { "none".into() } else { known.join(", ") }
+                    if known.is_empty() {
+                        "none".into()
+                    } else {
+                        known.join(", ")
+                    }
                 );
             }
             out.insert(k.clone(), v.clone());
@@ -295,7 +310,8 @@ fn check_step(step: &Step, agents: &[String], earlier: &HashSet<&str>, nested: b
     if kind != Kind::Run && step.timeout_secs.is_some() {
         bail!("timeout_secs only applies to run steps");
     }
-    if kind != Kind::Foreach && (step.as_name.is_some() || step.step.is_some() || step.limit.is_some())
+    if kind != Kind::Foreach
+        && (step.as_name.is_some() || step.step.is_some() || step.limit.is_some())
     {
         bail!("as/step/limit only apply to foreach steps");
     }
@@ -322,10 +338,14 @@ fn check_step(step: &Step, agents: &[String], earlier: &HashSet<&str>, nested: b
             bail!("loop.max must be between 1 and {MAX_LOOP}");
         }
         let u = &l.until;
-        let n = [u.run.is_some(), u.output_contains.is_some(), u.empty.is_some()]
-            .iter()
-            .filter(|b| **b)
-            .count();
+        let n = [
+            u.run.is_some(),
+            u.output_contains.is_some(),
+            u.empty.is_some(),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count();
         if n != 1 {
             bail!("loop.until needs exactly one of run, output_contains, empty");
         }
@@ -363,7 +383,10 @@ fn check_step(step: &Step, agents: &[String], earlier: &HashSet<&str>, nested: b
                 }
                 check_step(c, agents, earlier, true).with_context(|| format!("\"{}\"", c.id))?;
                 if RESERVED.contains(&c.id.as_str()) {
-                    bail!("\"{}\" is reserved inside parallel (it is a result field)", c.id);
+                    bail!(
+                        "\"{}\" is reserved inside parallel (it is a result field)",
+                        c.id
+                    );
                 }
                 if !ids.insert(c.id.as_str()) {
                     bail!("duplicate id \"{}\" inside parallel", c.id);
@@ -401,7 +424,11 @@ mod tests {
     use super::*;
 
     fn agents() -> Vec<String> {
-        vec!["general-purpose".into(), "explore".into(), "implementor".into()]
+        vec![
+            "general-purpose".into(),
+            "explore".into(),
+            "implementor".into(),
+        ]
     }
 
     const GOOD: &str = r#"
@@ -460,13 +487,31 @@ output: "{{ steps.fix.output }}"
 
     #[test]
     fn rejects_bad_structure() {
-        assert!(invalid("name: x\nsteps:\n  - id: a\n    prompt: p\n    run: r\n").contains("exactly one"));
-        assert!(invalid("name: x\nsteps:\n  - id: a\n    run: r\n    model: m\n").contains("only applies to agent"));
-        assert!(invalid("name: x\nsteps:\n  - id: a\n    agent: nope\n    prompt: p\n").contains("unknown agent"));
-        assert!(invalid("name: x\nsteps:\n  - id: a\n    run: r\n  - id: a\n    run: r\n").contains("duplicate"));
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    prompt: p\n    run: r\n")
+                .contains("exactly one")
+        );
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    run: r\n    model: m\n")
+                .contains("only applies to agent")
+        );
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    agent: nope\n    prompt: p\n")
+                .contains("unknown agent")
+        );
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    run: r\n  - id: a\n    run: r\n")
+                .contains("duplicate")
+        );
         assert!(invalid("name: x\nsteps:\n  - id: a\n    run: \"{{ steps.b.output }}\"\n  - id: b\n    run: r\n").contains("not an earlier"));
-        assert!(invalid("name: x\nsteps:\n  - id: a\n    prompt: p\n    loop: { until: {} }\n").contains("exactly one of"));
-        assert!(invalid("name: x\nsteps:\n  - id: a\n    foreach: \"{{ inputs.x }}\"\n").contains("needs a `step`"));
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    prompt: p\n    loop: { until: {} }\n")
+                .contains("exactly one of")
+        );
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    foreach: \"{{ inputs.x }}\"\n")
+                .contains("needs a `step`")
+        );
         assert!(invalid("name: x\nsteps: []\n").contains("no steps"));
     }
 

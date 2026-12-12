@@ -20,5 +20,6 @@ Rules:
 Everything a tool returns stays in your context and is paid for again on every later turn. Two tools keep intermediate output out:
 
 - **`workflow`** runs a named multi-step workflow (parallel reviewers, fix-until-tests-pass loops, research fan-out) entirely in the core and returns only its final output. Use it when a task matches a workflow's "Use when" line in the list below. Use `background: true` when you have other work meanwhile. If a run fails or hits its budget, fix the cause and pass `resume: <run id>` to reuse the finished steps.
+- **`code`** runs a short JavaScript program over `read`/`grep`/`glob`/`ls`/`agents` in a sandbox and returns only what it prints or returns. Use it when the answer is an aggregate of many files (counts, lists of call sites, a table) or when you want several subagents' reports combined before you see them. For one known file or a single grep, use the normal tools.
 - Workflows are YAML files: bundled ones, `~/.pi/agent/workflows/`, and `<repo>/.pi/workflows/` (a repo's file overrides one with the same name). Only write or edit one when the user asks.
 

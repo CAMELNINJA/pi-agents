@@ -562,6 +562,52 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerTool({
+    name: "code",
+    label: "Code",
+    description:
+      "Run a short JavaScript program in a sandbox inside the project and get back only what it prints or returns. " +
+      "Use it instead of many read/grep calls when you need an aggregate (counts, lists, a summary table) rather than the raw text, " +
+      "or to fan out several subagents and combine their reports. Host functions (synchronous): " +
+      "read(path, {offset, limit}) → string; ls(path) → [{name, dir, size}]; glob(pattern, {path, max}) → [path]; " +
+      "grep(regex | /re/i, {path, glob, max}) → [{file, line, text}] (respects .gitignore); " +
+      "agent(prompt, {type, model, description}) → {ok, text, cost}; agents([{prompt, type}, ...]) → same, in parallel; " +
+      "exec(cmd, {timeout}) → {code, output} (only if enabled in config); print(...). " +
+      "Use `return` for structured results. Paths are relative to the project. No network, no file writes: make edits with the normal tools.",
+    promptSnippet: "code: run a JS script over read/grep/glob/agents; only its printed/returned result enters your context.",
+    parameters: Type.Object({
+      description: Type.String({ description: "Short (3-6 word) summary of what the script does" }),
+      script: Type.String({ description: "JavaScript body; may use return and await" }),
+      timeout_ms: Type.Optional(Type.Number({ description: "Execution time limit, default 60000 (waiting on agents does not count)" })),
+      cwd: Type.Optional(Type.String({ description: "Working directory inside the project" })),
+    }),
+    async execute(_toolCallId: string, params: Json, signal: AbortSignal | undefined, onUpdate: Json) {
+      const c = ensureCore();
+      const runId = `code-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const onAbort = () => void c.call("code_stop", { runId }).catch(() => {});
+      signal?.addEventListener("abort", onAbort, { once: true });
+      onUpdate?.(text(`running script: ${params.description}`));
+      try {
+        const r = await c.call("code_run", { script: params.script, timeoutMs: params.timeout_ms, cwd: params.cwd, runId });
+        const parts: string[] = [];
+        if (r.output) parts.push(r.output);
+        if (r.result !== null && r.result !== undefined) {
+          parts.push(typeof r.result === "string" ? r.result : JSON.stringify(r.result, null, 2));
+        }
+        if (r.error) parts.push(`Error: ${r.error}`);
+        const st = r.stats ?? {};
+        const counts = ["reads", "greps", "globs", "agents", "execs"]
+          .filter((k) => st[k])
+          .map((k) => `${st[k]} ${k}`)
+          .join(", ");
+        parts.push(`— code · ${r.elapsed_ms}ms${counts ? ` · ${counts}` : ""}${st.cost ? ` · $${Number(st.cost).toFixed(4)}` : ""}${st.truncated ? " · output truncated" : ""}`);
+        return { ...text(parts.join("\n\n"), { ok: r.ok }), isError: !r.ok };
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    },
+  });
+
   pi.registerCommand("workflow", {
     description: "Run a workflow: /workflow <name> [key=value ...]  (or /workflow resume <run-id>)",
     handler: async (args: string, ctx: Json) => {

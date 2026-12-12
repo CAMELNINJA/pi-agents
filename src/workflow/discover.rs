@@ -116,11 +116,10 @@ mod tests {
     #[test]
     fn bundled_workflows_are_valid() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents: Vec<String> =
-            crate::agents::discover(&[(root.join("agents"), "bundled")])
-                .into_iter()
-                .map(|a| a.name)
-                .collect();
+        let agents: Vec<String> = crate::agents::discover(&[(root.join("agents"), "bundled")])
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
         let (all, broken) = discover(&[(root.join("workflows"), "bundled")]);
         assert!(broken.is_empty(), "{broken:?}");
         assert!(all.len() >= 3);
@@ -139,7 +138,12 @@ mod tests {
         write(&bundled, "review.yaml", "review", "bundled");
         write(&bundled, "other.yml", "other", "bundled other");
         write(&user, "review.yaml", "review", "user");
-        write(&project.join(".pi/workflows"), "r.yaml", "review", "project");
+        write(
+            &project.join(".pi/workflows"),
+            "r.yaml",
+            "review",
+            "project",
+        );
         std::fs::write(user.join("bad.yaml"), "name: [").unwrap();
         std::fs::write(user.join("notes.txt"), "ignored").unwrap();
 

@@ -117,13 +117,17 @@ pub fn tail(id: &str, linger: u64, dir: Option<PathBuf>) -> Result<()> {
     let label = format!("{} · {}", rec.agent_type, rec.description);
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "{}", rex::status_escape("working", &label));
-    
+
     // Fetch OpenRouter balance once if the agent uses OpenRouter
-    let is_openrouter = rec.model.as_deref().map(|m| m.starts_with("openrouter/")).unwrap_or(false);
+    let is_openrouter = rec
+        .model
+        .as_deref()
+        .map(|m| m.starts_with("openrouter/"))
+        .unwrap_or(false);
     if is_openrouter {
         fetch_openrouter_balance_once();
     }
-    
+
     let mut pos = 0u64;
     let mut last_status_update = Instant::now();
     loop {

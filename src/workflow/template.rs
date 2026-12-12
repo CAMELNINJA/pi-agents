@@ -101,7 +101,8 @@ mod tests {
 
     #[test]
     fn renders_paths() {
-        let ctx = json!({"inputs": {"t": "src"}, "steps": {"a": {"json": {"xs": [1, {"k": "v"}]}}}});
+        let ctx =
+            json!({"inputs": {"t": "src"}, "steps": {"a": {"json": {"xs": [1, {"k": "v"}]}}}});
         assert_eq!(render("in {{ inputs.t }}!", &ctx), "in src!");
         assert_eq!(render("{{steps.a.json.xs.1.k}}", &ctx), "v");
         assert_eq!(render("{{ missing.x }}|", &ctx), "|");

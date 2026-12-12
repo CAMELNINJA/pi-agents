@@ -18,6 +18,10 @@ pub struct Config {
     pub max_concurrent: usize,
     /// Byte cap on the report handed back to the main agent.
     pub report_cap_bytes: usize,
+    /// Allow `exec()` (shell commands) in code mode scripts.
+    pub code_exec: bool,
+    /// Byte cap on code mode output and on its JSON result (each).
+    pub code_output_cap_bytes: usize,
 }
 
 impl Default for Config {
@@ -29,6 +33,8 @@ impl Default for Config {
             subagent_extensions: Vec::new(),
             max_concurrent: 6,
             report_cap_bytes: 50 * 1024,
+            code_exec: false,
+            code_output_cap_bytes: 20 * 1024,
         }
     }
 }

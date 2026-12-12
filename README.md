@@ -54,8 +54,83 @@ pi extensions must be TypeScript, so the shim holds only what needs to live insi
 | `agent_send` | `id`, `message`, optional `background` |
 | `agent_status` | optional `id` |
 | `agent_stop` | `id` |
+| `workflow` | `name`, optional `inputs` (object), `background`, `resume` (run id) |
+| `code` | `description`, `script` (JavaScript), optional `timeout_ms`, `cwd` |
 
-Commands: `/agents` lists this session's agents. `/review [plan <file>]` opens leaf.
+Commands: `/agents` lists this session's agents. `/review [plan <file>]` opens leaf. `/workflow <name> [key=value ...]` starts a workflow in the background (`/workflow resume <run-id>` resumes one). `/workflows` lists workflows and recent runs.
+
+## Workflows
+
+A workflow is a YAML file the core runs on its own. Intermediate agent reports and command output never enter the main agent's context; only the workflow's `output` comes back, so long multi-step jobs cost far fewer main-model tokens. Each step can use a cheaper model.
+
+Files are searched in this order, and a later file overrides an earlier one with the same `name`:
+
+1. bundled `workflows/` (`review`, `fix-until-green`, `research`)
+2. `~/.pi/agent/workflows/*.yaml`
+3. `<repo>/.pi/workflows/*.yaml`, only when the project is trusted
+
+```yaml
+name: review
+description: Parallel review, then one verification pass
+when_to_use: Before a PR                  # shown to the model
+inputs:
+  target: { description: "git range or path", default: "git diff HEAD" }
+budget: { max_usd: 0.50 }                 # stops live agents when exceeded
+concurrency: 4
+steps:
+  - id: scan
+    parallel:
+      - id: bugs
+        agent: reviewer                   # any subagent_type
+        model: openrouter/nvidia/nemotron-3.5-lightning   # optional override
+        prompt: "Bugs in {{ inputs.target }}"
+        schema: { type: object, required: [findings] }    # answer parsed into .json, repaired up to 2 times
+      - id: tests
+        run: "cargo test 2>&1 | tail -40" # shell step
+        continue_on_error: true
+  - id: each
+    foreach: "{{ steps.scan.bugs.json.findings }}"
+    as: finding
+    limit: 10
+    step: { id: check, agent: explore, prompt: "Is this real? {{ finding }}" }
+  - id: fix
+    when: "{{ steps.scan.bugs.json.findings }}"   # skipped when empty
+    agent: implementor
+    prompt: "Fix: {{ steps.scan.bugs.json.findings }}"
+    loop:
+      max: 3
+      until: { run: "cargo test" }        # or output_contains: DONE, or empty: json.gaps
+      feedback: "Still failing:\n{{ until.output }}"   # sent to the same agent session
+output: "{{ steps.fix.output }}"
+```
+
+- Step kinds: `prompt` (agent), `run` (shell, `sh -c` in the project, filtered env, `timeout_secs`), `parallel` (agent/run children), `foreach` (one child per item; items from a JSON array or lines).
+- Templates are `{{ path }}` lookups only: `inputs.*`, `steps.<id>.output|json|status|exit_code`, `steps.<parallel>.<child>.*`, `steps.<foreach>.items.N.*`, and inside loops `until.output`, `loop.iteration`.
+- Unknown keys are errors. A failed step fails the run unless `continue_on_error: true`.
+- Every run is recorded in `~/.pi/agent/pi-agents/workflow-runs/<run-id>.json`. `resume` reuses the steps that finished, as long as the workflow file has not changed.
+
+## Code mode
+
+The `code` tool runs a JavaScript program in an embedded QuickJS sandbox, so the model can do in one call what would otherwise take many tool calls, and only gets back what the script prints or returns:
+
+```js
+const byFile = {};
+for (const m of grep(/\.unwrap\(\)/, { glob: "*.rs" })) byFile[m.file] = (byFile[m.file] || 0) + 1;
+return Object.entries(byFile).sort((a, b) => b[1] - a[1]).slice(0, 10);
+```
+
+| Function | Returns |
+|---|---|
+| `read(path, {offset, limit})` | file text (`offset` is a 1-based line) |
+| `ls(path)` | `[{name, dir, size}]` |
+| `glob(pattern, {path, max})` | relative paths, `.gitignore` respected |
+| `grep(regex, {path, glob, max})` | `[{file, line, text}]` |
+| `agent(prompt, {type, model, description})` | `{ok, status, text, cost}` |
+| `agents([{prompt, type}, ...])` | the same, run in parallel (up to 8) |
+| `exec(cmd, {timeout})` | `{code, output}`; only with `"codeExec": true` |
+| `print(...)` / `console.log` | adds to the output |
+
+There is no network and no file writing; edits go through pi's normal tools so they show up in the diff. Paths cannot leave the project. Limits: 60 s of execution by default (time spent waiting on agents or `exec` does not count), 256 MB of memory, 20 KiB each for output and result.
 
 ## Agents
 
@@ -106,7 +181,9 @@ Ids can be shortened to any unique prefix.
   "reportCapBytes": 51200,
   "envAllow": ["AWS_SESSION_TOKEN"],
   "subagentExtensions": ["~/.pi/agent/npm/node_modules/@gotgenes/pi-permission-system"],
-  "hideRexAdapterSubagent": true
+  "hideRexAdapterSubagent": true,
+  "codeExec": false,
+  "codeOutputCapBytes": 20480
 }
 ```
 

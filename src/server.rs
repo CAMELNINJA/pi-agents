@@ -126,6 +126,8 @@ pub(crate) struct Shared {
     self_exe: PathBuf,
     /// Live workflow runs by run id.
     pub(crate) workflows: Mutex<HashMap<String, Arc<crate::workflow::engine::Ctl>>>,
+    /// Running code mode scripts by caller run id → cancel flag.
+    pub(crate) code_runs: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl Usage {
@@ -180,7 +182,7 @@ pub fn get_balance_cache() -> &'static Mutex<OpenRouterBalance> {
 pub fn start_openrouter_balance_refresh() -> Option<tokio::task::JoinHandle<()>> {
     let api_key = get_openrouter_api_key()?;
     let client = OpenRouterClient::new(api_key);
-    
+
     Some(tokio::spawn(async move {
         let mut interval = interval(Duration::from_secs(300)); // 5 minutes
         loop {
@@ -206,10 +208,10 @@ pub fn status_line(rec: &Record) -> String {
     let u = &rec.usage;
     let model = rec.model.as_deref().unwrap_or("default model");
     let mut parts = Vec::new();
-    
+
     // Agent type and model
     parts.push(format!("{} · {}", rec.agent_type, model));
-    
+
     // Turns and tokens
     if u.turns > 0 {
         parts.push(format!("{} turns", u.turns));
@@ -227,26 +229,30 @@ pub fn status_line(rec: &Record) -> String {
         }
         parts.push(tok.join(" "));
     }
-    
+
     // Cost
     if u.cost > 0.0 {
         parts.push(format!("${:.4}", u.cost));
     }
-    
+
     // OpenRouter balance (if model uses OpenRouter)
-    let is_openrouter = rec.model.as_deref().map(|m| m.starts_with("openrouter/")).unwrap_or(false);
+    let is_openrouter = rec
+        .model
+        .as_deref()
+        .map(|m| m.starts_with("openrouter/"))
+        .unwrap_or(false);
     if is_openrouter {
         let balance = get_cached_openrouter_balance();
         if let Some(short) = balance.format_short() {
             parts.push(short);
         }
     }
-    
+
     // Worktree
     if let Some(wt) = &rec.worktree {
         parts.push(format!("wt: {}", wt.branch));
     }
-    
+
     parts.join(" · ")
 }
 
@@ -340,6 +346,13 @@ impl Shared {
             "workflow_stop" => self.workflow_stop(
                 serde_json::from_value(params).context("invalid workflow_stop params")?,
             ),
+            "code_run" => {
+                self.code_run(serde_json::from_value(params).context("invalid code_run params")?)
+                    .await
+            }
+            "code_stop" => {
+                self.code_stop(serde_json::from_value(params).context("invalid code_stop params")?)
+            }
             other => bail!("unknown method: {other}"),
         }
     }
@@ -563,7 +576,10 @@ impl Shared {
     }
 
     async fn send(self: &Arc<Self>, p: SendParams) -> Result<Value> {
-        Ok(self.send_agent(&p.id, p.message, RunHooks::default()).await?.0)
+        Ok(self
+            .send_agent(&p.id, p.message, RunHooks::default())
+            .await?
+            .0)
     }
 
     pub(crate) async fn send_agent(
@@ -699,7 +715,7 @@ impl Shared {
 
         let me = self.clone();
         tokio::spawn(async move {
-            me.run_task(rec, dir, spec, stop_rx, pane, hooks, done_tx)
+            me.run_task(rec, dir, spec, stop_rx, pane, (hooks, done_tx))
                 .await
         });
         done_rx
@@ -712,8 +728,7 @@ impl Shared {
         spec: runner::RunSpec,
         stop_rx: watch::Receiver<bool>,
         pane: Option<(rex::Location, String)>,
-        hooks: RunHooks,
-        done_tx: oneshot::Sender<Finished>,
+        (hooks, done_tx): (RunHooks, oneshot::Sender<Finished>),
     ) {
         let log = spec.log.clone();
         let permit = self.sem.clone().acquire_owned().await.ok();
@@ -886,6 +901,9 @@ impl Shared {
         for ctl in self.workflows.lock().unwrap().values() {
             ctl.cancel();
         }
+        for flag in self.code_runs.lock().unwrap().values() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         for tx in self.running.lock().unwrap().values() {
             let _ = tx.send(true);
         }
@@ -894,10 +912,10 @@ impl Shared {
 
 pub async fn serve() -> Result<()> {
     let config = config::load();
-    
+
     // Start background OpenRouter balance refresh if API key is available
     let _balance_refresh = start_openrouter_balance_refresh();
-    
+
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -919,6 +937,7 @@ pub async fn serve() -> Result<()> {
         panes: tokio::sync::Mutex::new(rex::Panes::default()),
         self_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pi-agents")),
         workflows: Mutex::new(HashMap::new()),
+        code_runs: Mutex::new(HashMap::new()),
     });
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -1095,7 +1114,7 @@ mod tests {
             last_fetched: Some(Instant::now()),
             ..Default::default()
         };
-        
+
         let rec = Record {
             id: "abc123".into(),
             agent_type: "implementor".into(),
@@ -1139,7 +1158,7 @@ mod tests {
             last_fetched: Some(Instant::now()),
             ..Default::default()
         };
-        
+
         let rec = Record {
             id: "abc123".into(),
             agent_type: "implementor".into(),

@@ -1,5 +1,6 @@
 mod agents;
 mod cli;
+mod codemode;
 mod config;
 mod fork;
 mod openrouter;

@@ -324,7 +324,6 @@ fn closing_stdin_stops_running_agents() {
     }
 }
 
-
 fn write_workflow(root: &Path, file: &str, yaml: &str) {
     let dir = root.join("agent/workflows");
     std::fs::create_dir_all(&dir).unwrap();
@@ -391,9 +390,15 @@ output: "{{{{ steps.scan.sh.output }}}} | {{{{ steps.each.items.1.output }}}} | 
     let done = wf_done(&mut s, &run);
     assert_eq!(done["status"], "done", "{done}");
     let out = done["output"].as_str().unwrap();
-    assert!(out.starts_with("from-shell | report for: item b | report for: The check is not met yet"), "{out}");
+    assert!(
+        out.starts_with("from-shell | report for: item b | report for: The check is not met yet"),
+        "{out}"
+    );
     // 1 find + 2 items + fix + 1 loop follow-up, 0.001 each.
-    assert!((done["cost"].as_f64().unwrap() - 0.005).abs() < 1e-9, "{done}");
+    assert!(
+        (done["cost"].as_f64().unwrap() - 0.005).abs() < 1e-9,
+        "{done}"
+    );
 
     // Internal agents do not emit `done` events for the shim.
     assert!(!s.stash.iter().any(|v| v["event"] == "done"));
@@ -403,8 +408,19 @@ output: "{{{{ steps.scan.sh.output }}}} | {{{{ steps.each.items.1.output }}}} | 
         .filter(|v| v["event"] == "workflow_progress" && v["status"] == "ok")
         .map(|v| v["step"].as_str().unwrap().to_string())
         .collect();
-    for step in ["scan.find", "scan.sh", "scan", "each[0]", "each[1]", "each", "fix"] {
-        assert!(progress.iter().any(|p| p == step), "no ok progress for {step}: {progress:?}");
+    for step in [
+        "scan.find",
+        "scan.sh",
+        "scan",
+        "each[0]",
+        "each[1]",
+        "each",
+        "fix",
+    ] {
+        assert!(
+            progress.iter().any(|p| p == step),
+            "no ok progress for {step}: {progress:?}"
+        );
     }
 
     let st = s.call("workflow_status", json!({"runId": run})).unwrap();
@@ -435,7 +451,10 @@ fn workflow_budget_and_resume() {
         .to_string();
     let done = wf_done(&mut s, &run);
     assert_eq!(done["status"], "budget_exhausted", "{done}");
-    assert!(done["output"].as_str().unwrap().contains(&format!("resume={run}")));
+    assert!(done["output"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("resume={run}")));
 
     let run = s.call("run_workflow", json!({"name": "r"})).unwrap()["runId"]
         .as_str()
@@ -459,11 +478,13 @@ fn workflow_budget_and_resume() {
         .unwrap()
         .matches("--mode")
         .count();
-    assert_eq!(calls_before, calls_after, "resume must not rerun the finished agent step");
-    assert!(s
-        .stash
-        .iter()
-        .any(|v| v["event"] == "workflow_progress" && v["run"] == run2.as_str() && v["status"] == "reused"));
+    assert_eq!(
+        calls_before, calls_after,
+        "resume must not rerun the finished agent step"
+    );
+    assert!(s.stash.iter().any(|v| v["event"] == "workflow_progress"
+        && v["run"] == run2.as_str()
+        && v["status"] == "reused"));
 
     // A changed file refuses to resume.
     write_workflow(
@@ -473,4 +494,46 @@ fn workflow_budget_and_resume() {
     );
     let err = s.call("run_workflow", json!({"resume": run})).unwrap_err();
     assert!(err.contains("changed since run"), "{err}");
+}
+
+#[test]
+fn code_mode_runs_scripts_with_host_functions() {
+    let (root, project) = setup();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/a.rs"), "// TODO a\nfn a() {}\n").unwrap();
+    std::fs::write(project.join("src/b.rs"), "// TODO b\n// TODO c\n").unwrap();
+    let mut s = Server::start(root.path());
+    init(&mut s, root.path(), &project);
+
+    let r = s
+        .call(
+            "code_run",
+            json!({"script": r#"
+                const byFile = {};
+                for (const m of grep("TODO")) byFile[m.file] = (byFile[m.file] || 0) + 1;
+                const reps = agents([{ prompt: "look at a", type: "explore" }, { prompt: "look at b" }]);
+                print("checked", Object.keys(byFile).length, "files");
+                return { byFile, reports: reps.map(r => r.text) };
+            "#}),
+        )
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["output"], "checked 2 files");
+    assert_eq!(r["result"]["byFile"]["src/b.rs"], 2);
+    assert_eq!(
+        r["result"]["reports"],
+        json!(["report for: look at a", "report for: look at b"])
+    );
+    assert_eq!(r["stats"]["agents"], 2);
+    // Code-mode agents are internal: no `done` events reach the shim.
+    assert!(!s.stash.iter().any(|v| v["event"] == "done"));
+
+    let r = s
+        .call("code_run", json!({"script": "return exec('id')"}))
+        .unwrap();
+    assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("disabled"));
+
+    let err = s.call("code_run", json!({"script": "  "})).unwrap_err();
+    assert!(err.contains("empty"));
 }
