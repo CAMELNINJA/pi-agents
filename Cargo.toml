@@ -1,0 +1,29 @@
+[package]
+name = "pi-agents"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+description = "Claude-Code-style subagents for pi: one agent tool with fork, background runs and worktrees"
+repository = "https://github.com/CAMELNINJA/pi-agents"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tokio = { version = "1.38", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+strip = true
