@@ -56,6 +56,7 @@ pi extensions must be TypeScript, so the shim holds only what needs to live insi
 | `agent_stop` | `id` |
 | `workflow` | `name`, optional `inputs` (object), `background`, `resume` (run id) |
 | `code` | `description`, `script` (JavaScript), optional `timeout_ms`, `cwd` |
+| `memory` | `action` (`search`, `list`, `get`, `save`, `forget`), plus `query`, `kinds`, `limit`, `all_projects`, `id`, `title`, `body`, `kind` as the action needs |
 
 Commands: `/agents` lists this session's agents. `/review [plan <file>]` opens leaf. `/workflow <name> [key=value ...]` starts a workflow in the background (`/workflow resume <run-id>` resumes one). `/workflows` lists workflows and recent runs.
 
@@ -65,7 +66,7 @@ A workflow is a YAML file the core runs on its own. Intermediate agent reports a
 
 Files are searched in this order, and a later file overrides an earlier one with the same `name`:
 
-1. bundled `workflows/` (`review`, `fix-until-green`, `research`)
+1. bundled `workflows/` (`review`, `fix-until-green`, `research`, `design-challenge`)
 2. `~/.pi/agent/workflows/*.yaml`
 3. `<repo>/.pi/workflows/*.yaml`, only when the project is trusted
 
@@ -104,9 +105,11 @@ steps:
 output: "{{ steps.fix.output }}"
 ```
 
-- Step kinds: `prompt` (agent), `run` (shell, `sh -c` in the project, filtered env, `timeout_secs`), `parallel` (agent/run children), `foreach` (one child per item; items from a JSON array or lines).
+- Step kinds: `prompt` (agent), `run` (shell, `sh -c` in the project, filtered env, `timeout_secs`), `parallel` (agent/run children), `foreach` (one child per item; items from a JSON array or lines), `memory` (`memory: { search: "{{ inputs.task }}", kinds: [decision], limit: 8 }` searches [memory](#memory) for the project; `.output` is a markdown list of hits, empty when none, and `.json` the hits).
 - Templates are `{{ path }}` lookups only: `inputs.*`, `steps.<id>.output|json|status|exit_code`, `steps.<parallel>.<child>.*`, `steps.<foreach>.items.N.*`, and inside loops `until.output`, `loop.iteration`.
 - Unknown keys are errors. A failed step fails the run unless `continue_on_error: true`.
+- YAML anchors and aliases work, so several steps can share one prompt or schema.
+- `design-challenge` (inputs `task`, optional `context`): reads memory, maps the code with `explore`, has `architect` draft a technical design and `integrator` an integration plan in parallel, lets `skeptic`, `ops-security` and `integrator` challenge them, then has `architect` answer every objection and write the final document (design, integration plan, decisions on objections, rejected alternatives, risks, open questions).
 - Every run is recorded in `~/.pi/agent/pi-agents/workflow-runs/<run-id>.json`. `resume` reuses the steps that finished, as long as the workflow file has not changed.
 
 ## Code mode
@@ -152,11 +155,27 @@ System prompt for the agent.
 
 Lookup order, where later entries override earlier ones by name:
 
-1. bundled `agents/` (`explore`, `implementor`, `reviewer`)
+1. bundled `agents/` (`explore`, `implementor`, `reviewer`, and the read-only design roles `architect`, `integrator`, `skeptic`, `ops-security`)
 2. `~/.pi/agent/agents/*.md`
 3. `<project>/.pi/agents/*.md`, only for trusted projects
 
 Agents without `model` use the main agent's model. Rename a file to `name.md.disabled` to turn it off.
+
+## Memory
+
+A local store, per project, of decisions, notes, agent reports and workflow outputs, with full-text search. It is one SQLite file with an FTS5 index at `~/.pi/agent/pi-agents/memory.db` (under `PI_AGENTS_STATE_DIR` when set).
+
+- **Kinds.** `decision` and `note` are saved explicitly (the `memory` tool, `pi-agents memory save`). `agent` and `workflow` entries are added automatically: the final report of every top-level agent that finishes successfully, and the output of every workflow run that ends `done`. Agents started by a workflow are not stored on their own; only the workflow's output is. Set `"memoryAutoIndex": false` to turn automatic entries off.
+- **Projects.** Entries are keyed by the project's git root, so subdirectories share one memory. Searches stay inside the current project unless `all_projects` / `--all-projects` is given. The `memory` tool accepts `all_projects` only in a trusted project, so an untrusted repo cannot prompt the model into reading other projects' memory; the CLI is not restricted.
+- **Search.** Words are matched case-insensitively and OR-ed, best matches first (titles weigh more). Words of five or more letters also match other endings (`памяти` finds `память`), so search with a few content words, not a sentence. Bodies are capped at 32 KiB.
+
+```sh
+pi-agents memory search sqlite storage [--kind decision] [--all-projects] [--limit N] [--json]
+pi-agents memory list [--kind agent]
+pi-agents memory show <id>
+echo "FTS5, one file per user; rejected: embeddings" | pi-agents memory save --kind decision --title "Memory in SQLite"
+pi-agents memory forget <id>
+```
 
 ## CLI
 
@@ -166,6 +185,7 @@ pi-agents logs <id>               # full log and report
 pi-agents tail <id>               # follow a running agent
 pi-agents stop <id>
 pi-agents review [--plan FILE] [-- leaf args]
+pi-agents memory search|list|show|save|forget   # see Memory
 ```
 
 Ids can be shortened to any unique prefix.
@@ -184,7 +204,8 @@ Ids can be shortened to any unique prefix.
   "subagentExtensions": ["~/.pi/agent/npm/node_modules/@gotgenes/pi-permission-system"],
   "hideRexAdapterSubagent": true,
   "codeExec": false,
-  "codeOutputCapBytes": 20480
+  "codeOutputCapBytes": 20480,
+  "memoryAutoIndex": true
 }
 ```
 
@@ -197,7 +218,7 @@ Subagents run without asking for confirmation, so they are limited:
 - **Filtered environment.** Variables that look like credentials (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*AUTH*`, …), `SSH_AUTH_SOCK`, `KUBECONFIG`, `DOCKER_CONFIG`, `NETRC` and `REX_*` are dropped. Provider keys ending in `_API_KEY` are kept, and `envAllow` re-allows variables by name.
 - **Confined cwd.** `cwd` must resolve, after following symlinks, to the project or a folder inside it.
 - **No project resources.** Subagents start with `--no-extensions -na`. Only `subagentExtensions` are loaded into them; listing pi-permission-system there forwards their `ask` prompts to your pi.
-- **Private files.** Records, logs and transcripts live in `~/.pi/agent/pi-agents/` with mode `0700`.
+- **Private files.** Records, logs and transcripts live in `~/.pi/agent/pi-agents/` with mode `0700`. The memory database there (`memory.db`, mode `0600`) keeps agent reports and workflow outputs in plain text; anything an agent wrote into a report, including a secret it read, stays there until you `pi-agents memory forget` it.
 
 These limits reduce prompt-injection risk but do not remove it: an agent with `bash` can run any command as you.
 

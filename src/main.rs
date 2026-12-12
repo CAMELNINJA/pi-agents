@@ -3,6 +3,7 @@ mod cli;
 mod codemode;
 mod config;
 mod fork;
+mod memory;
 mod openrouter;
 mod registry;
 mod rex;
@@ -53,6 +54,11 @@ enum Command {
     },
     /// Stop a running agent.
     Stop { id: String },
+    /// Search and manage local memory (notes, decisions, agent and workflow reports).
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
+    },
     /// Review the current diff (or a plan file) in leaf, beside pi when inside Rex.
     Review {
         #[arg(long)]
@@ -61,6 +67,35 @@ enum Command {
         #[arg(last = true)]
         extra: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Full-text search, best matches first.
+    Search {
+        /// Words to look for.
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[command(flatten)]
+        filter: cli::MemoryFilter,
+    },
+    /// Newest entries first.
+    List {
+        #[command(flatten)]
+        filter: cli::MemoryFilter,
+    },
+    /// Print one entry in full.
+    Show { id: i64 },
+    /// Add an entry; the body is read from stdin.
+    Save {
+        #[arg(long)]
+        title: String,
+        /// note, decision, agent or workflow.
+        #[arg(long, default_value = "note")]
+        kind: String,
+    },
+    /// Delete an entry.
+    Forget { id: i64 },
 }
 
 #[tokio::main]
@@ -77,6 +112,13 @@ async fn main() {
         }
         Command::Stop { id } => cli::stop(&id),
         Command::Review { plan, extra } => cli::review(plan, extra).await,
+        Command::Memory { action } => match action {
+            MemoryCmd::Search { query, filter } => cli::memory_search(&query.join(" "), &filter),
+            MemoryCmd::List { filter } => cli::memory_list(&filter),
+            MemoryCmd::Show { id } => cli::memory_show(id),
+            MemoryCmd::Save { title, kind } => cli::memory_save(&title, &kind),
+            MemoryCmd::Forget { id } => cli::memory_forget(id),
+        },
     };
     if let Err(e) = result {
         eprintln!("pi-agents: {e:#}");

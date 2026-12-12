@@ -591,3 +591,130 @@ fn code_mode_runs_workflows_and_can_be_stopped() {
     let err = s.call("code_stop", json!({"runId": "c1"})).unwrap_err();
     assert!(err.contains("not running"));
 }
+
+#[test]
+fn memory_indexes_reports_and_workflows_and_searches() {
+    let (root, project) = setup();
+    write_workflow(
+        root.path(),
+        "m.yaml",
+        r#"
+name: m
+description: memory flow
+inputs: { task: { required: true } }
+steps:
+  - id: recall
+    memory: { search: "zebra", limit: 5 }
+  - id: inner
+    prompt: "giraffe inner {{ steps.recall.json.0.kind }}"
+output: "{{ steps.inner.output }} giraffe final"
+"#,
+    );
+    let mut s = Server::start(root.path());
+    init(&mut s, root.path(), &project);
+
+    // A finished top-level agent is remembered.
+    let id = s
+        .call(
+            "spawn",
+            json!({"description": "zebra hunt", "prompt": "find the zebra"}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.done(&id);
+    let r = s.call("memory_search", json!({"query": "zebra"})).unwrap();
+    let hits = r["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{r}");
+    assert_eq!(hits[0]["kind"], "agent");
+    assert_eq!(hits[0]["source"], id.as_str());
+    assert_eq!(hits[0]["title"], "general-purpose: zebra hunt");
+
+    // A workflow's memory step sees it; the workflow's own agents are not stored, its output is.
+    let run = s
+        .call(
+            "run_workflow",
+            json!({"name": "m", "inputs": {"task": "spot giraffes"}}),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = wf_done(&mut s, &run);
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(
+        done["output"]
+            .as_str()
+            .unwrap()
+            .contains("giraffe inner agent"),
+        "{done}"
+    );
+    let r = s
+        .call("memory_search", json!({"query": "giraffe"}))
+        .unwrap();
+    let hits = r["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{r}");
+    assert_eq!(hits[0]["kind"], "workflow");
+    assert_eq!(hits[0]["title"], "m: spot giraffes");
+    assert_eq!(hits[0]["source"], run.as_str());
+
+    // Explicit decisions: save, filter by kind, get, forget.
+    let saved = s
+        .call(
+            "memory_save",
+            json!({"kind": "decision", "title": "Хранить память в SQLite", "body": "Решение: FTS5, один файл"}),
+        )
+        .unwrap();
+    let mid = saved["id"].as_i64().unwrap();
+    let r = s
+        .call(
+            "memory_search",
+            json!({"query": "памяти", "kinds": ["decision"]}),
+        )
+        .unwrap();
+    assert_eq!(r["hits"][0]["id"], mid, "{r}");
+    assert!(r["text"].as_str().unwrap().contains("Хранить память"));
+    let e = s.call("memory_get", json!({"id": mid})).unwrap();
+    assert_eq!(e["body"], "Решение: FTS5, один файл");
+    let r = s.call("memory_list", json!({})).unwrap();
+    assert_eq!(r["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(r["hits"][0]["id"], mid, "newest first");
+    assert_eq!(
+        s.call("memory_forget", json!({"id": mid})).unwrap()["removed"],
+        true
+    );
+    assert!(s.call("memory_get", json!({"id": mid})).is_err());
+    let err = s
+        .call(
+            "memory_search",
+            json!({"query": "zebra", "allProjects": true}),
+        )
+        .unwrap_err();
+    assert!(err.contains("trusted project"), "{err}");
+    let err = s
+        .call("memory_list", json!({"allProjects": true}))
+        .unwrap_err();
+    assert!(err.contains("trusted project"), "{err}");
+    let err = s
+        .call("memory_search", json!({"query": "x", "kinds": ["secret"]}))
+        .unwrap_err();
+    assert!(err.contains("unknown memory kind"), "{err}");
+    let err = s
+        .call(
+            "memory_save",
+            json!({"kind": "note", "title": "t", "body": " "}),
+        )
+        .unwrap_err();
+    assert!(err.contains("body"), "{err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.path().join("state/memory.db"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}

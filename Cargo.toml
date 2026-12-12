@@ -18,6 +18,7 @@ libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 rquickjs = "0.8.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

@@ -114,6 +114,22 @@ pub struct Step {
 
     #[serde(default, rename = "loop")]
     pub loop_def: Option<LoopDef>,
+
+    // memory step
+    #[serde(default)]
+    pub memory: Option<MemoryStep>,
+}
+
+/// Searches local memory (notes, decisions, earlier reports) for the current project.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryStep {
+    pub search: String,
+    /// Restrict to these kinds (note, decision, agent, workflow).
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +170,7 @@ pub enum Kind {
     Run,
     Parallel,
     Foreach,
+    Memory,
 }
 
 impl Step {
@@ -163,6 +180,7 @@ impl Step {
             (self.run.is_some(), Kind::Run),
             (self.parallel.is_some(), Kind::Parallel),
             (self.foreach.is_some(), Kind::Foreach),
+            (self.memory.is_some(), Kind::Memory),
         ]
         .into_iter()
         .filter_map(|(on, k)| on.then_some(k))
@@ -170,11 +188,11 @@ impl Step {
         match kinds.as_slice() {
             [k] => Ok(*k),
             [] => bail!(
-                "step \"{}\" needs one of: prompt (agent step), run, parallel, foreach",
+                "step \"{}\" needs one of: prompt (agent step), run, parallel, foreach, memory",
                 self.id
             ),
             _ => bail!(
-                "step \"{}\" mixes prompt/run/parallel/foreach; use exactly one",
+                "step \"{}\" mixes prompt/run/parallel/foreach/memory; use exactly one",
                 self.id
             ),
         }
@@ -362,6 +380,7 @@ fn check_step(step: &Step, agents: &[String], earlier: &HashSet<&str>, nested: b
         step.foreach.as_deref(),
         step.loop_def.as_ref().and_then(|l| l.feedback.as_deref()),
         step.loop_def.as_ref().and_then(|l| l.until.run.as_deref()),
+        step.memory.as_ref().map(|m| m.search.as_str()),
     ];
     for tpl in templates.into_iter().flatten() {
         for r in step_refs(tpl) {
@@ -410,6 +429,23 @@ fn check_step(step: &Step, agents: &[String], earlier: &HashSet<&str>, nested: b
             if let Some(a) = &step.as_name {
                 if !valid_id(a) || matches!(a.as_str(), "steps" | "inputs" | "loop" | "until") {
                     bail!("as: \"{a}\" is not a usable name");
+                }
+            }
+        }
+        Kind::Memory => {
+            let m = step.memory.as_ref().unwrap();
+            if m.search.trim().is_empty() {
+                bail!("memory.search must not be empty");
+            }
+            for k in &m.kinds {
+                crate::memory::check_kind(k)?;
+            }
+            if let Some(l) = m.limit {
+                if l == 0 || l > crate::memory::MAX_LIMIT {
+                    bail!(
+                        "memory.limit must be between 1 and {}",
+                        crate::memory::MAX_LIMIT
+                    );
                 }
             }
         }
@@ -513,6 +549,26 @@ output: "{{ steps.fix.output }}"
                 .contains("needs a `step`")
         );
         assert!(invalid("name: x\nsteps: []\n").contains("no steps"));
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    memory: { search: \" \" }\n")
+                .contains("must not be empty")
+        );
+        assert!(invalid(
+            "name: x\nsteps:\n  - id: a\n    memory: { search: q, kinds: [secret] }\n"
+        )
+        .contains("unknown memory kind"));
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    memory: { search: q, limit: 0 }\n")
+                .contains("between 1")
+        );
+        assert!(
+            invalid("name: x\nsteps:\n  - id: a\n    memory: { search: q }\n    run: r\n")
+                .contains("exactly one")
+        );
+        assert!(invalid("name: x\nsteps:\n  - id: p\n    parallel:\n      - id: m\n        memory: { search: q }\n").contains("agent or run"));
+        assert!(
+            parse("name: x\nsteps:\n  - id: a\n    memory: { search: q, bogus: 1 }\n").is_err()
+        );
     }
 
     #[test]

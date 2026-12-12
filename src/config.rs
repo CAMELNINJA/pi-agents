@@ -22,6 +22,8 @@ pub struct Config {
     pub code_exec: bool,
     /// Byte cap on code mode output and on its JSON result (each).
     pub code_output_cap_bytes: usize,
+    /// Store finished top-level agent reports and workflow outputs in local memory.
+    pub memory_auto_index: bool,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             report_cap_bytes: 50 * 1024,
             code_exec: false,
             code_output_cap_bytes: 20 * 1024,
+            memory_auto_index: true,
         }
     }
 }

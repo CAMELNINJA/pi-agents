@@ -19,24 +19,30 @@ pub fn repair_message(errors: &[String]) -> String {
     )
 }
 
-/// The last fenced block that parses as JSON, else the whole text if it is JSON.
+/// The last fenced block that holds a JSON value, else the whole text if it is JSON.
+///
+/// The value is read with a streaming parser from the line after each fence, so a
+/// "```" inside a JSON string (models quote markdown in their findings) does not cut
+/// the block short. The value must be followed by the closing fence or the end.
 pub fn extract_json(text: &str) -> Option<Value> {
-    let mut blocks = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("```") {
-        let after = &rest[start + 3..];
-        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(after.len());
-        let body = &after[body_start..];
-        let Some(end) = body.find("```") else { break };
-        blocks.push(&body[..end]);
-        rest = &body[end + 3..];
-    }
-    for b in blocks.iter().rev() {
-        if let Ok(v) = serde_json::from_str::<Value>(b.trim()) {
-            return Some(v);
+    let mut found = None;
+    let mut from = 0;
+    while let Some(i) = text[from..].find("```") {
+        let after = from + i + 3;
+        from = after;
+        let Some(nl) = text[after..].find('\n') else {
+            break;
+        };
+        let body = &text[after + nl + 1..];
+        let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+        if let Some(Ok(v)) = values.next() {
+            let rest = body[values.byte_offset()..].trim_start();
+            if rest.is_empty() || rest.starts_with("```") {
+                found = Some(v);
+            }
         }
     }
-    serde_json::from_str::<Value>(text.trim()).ok()
+    found.or_else(|| serde_json::from_str::<Value>(text.trim()).ok())
 }
 
 fn type_ok(v: &Value, t: &str) -> bool {
@@ -128,6 +134,16 @@ mod tests {
         assert_eq!(extract_json("```\n[1,2]\n```"), Some(json!([1, 2])));
         assert_eq!(extract_json(" {\"x\":true} "), Some(json!({"x": true})));
         assert_eq!(extract_json("```json\nnot json\n```"), None);
+        // Fences quoted inside JSON strings (seen from real models) do not end the block.
+        let t = "```json\n{\"fix\": \"use fences (```\\n<body>\\n```) here\", \"n\": 1}\n```";
+        assert_eq!(
+            extract_json(t),
+            Some(json!({"fix": "use fences (```\n<body>\n```) here", "n": 1}))
+        );
+        assert_eq!(
+            extract_json("```json\n{\"a\": 1} trailing prose\n```"),
+            None
+        );
     }
 
     #[test]

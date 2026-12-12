@@ -59,6 +59,11 @@ pub trait Host: Send + Sync + 'static {
     fn stop_agent(&self, id: &str);
     fn project_dir(&self) -> PathBuf;
     fn shell_env(&self) -> Vec<(String, String)>;
+    /// Search local memory for the project. Hosts without memory find nothing.
+    fn memory_search(&self, q: crate::memory::Query) -> BoxFut<Result<Vec<crate::memory::Hit>>> {
+        let _ = q;
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Why a run ended early. Carried through `anyhow` and found again with `downcast_ref`.
@@ -363,6 +368,7 @@ impl Engine {
                 Kind::Agent | Kind::Run => self.clone().leaf(&step, &ctx, &path).await?,
                 Kind::Parallel => self.clone().parallel(&step, &ctx, &path).await?,
                 Kind::Foreach => self.clone().foreach(&step, &ctx, &path).await?,
+                Kind::Memory => self.memory_step(&step, &ctx).await,
             };
             let st = res.get("status").and_then(Value::as_str).unwrap_or("ok");
             self.progress(&path, st, json!({}));
@@ -587,6 +593,25 @@ impl Engine {
             return Ok((!template::truthy(&v), text, None));
         }
         Ok((true, String::new(), None))
+    }
+
+    /// `output` is a markdown list of the hits (empty when none), `json` the hits.
+    async fn memory_step(&self, step: &Step, ctx: &Value) -> Value {
+        let m = step.memory.clone().unwrap();
+        let q = crate::memory::Query {
+            text: template::render(&m.search, ctx),
+            project: None,
+            kinds: m.kinds,
+            limit: m.limit.unwrap_or(crate::memory::DEFAULT_LIMIT),
+        };
+        match self.host.memory_search(q).await {
+            Ok(hits) => json!({
+                "status": "ok",
+                "output": crate::memory::format_hits(&hits),
+                "json": hits,
+            }),
+            Err(e) => json!({"status": "failed", "output": "", "error": format!("{e:#}")}),
+        }
     }
 
     async fn shell_step(&self, step: &Step, ctx: &Value) -> Result<Value> {
@@ -897,6 +922,22 @@ mod tests {
         fn shell_env(&self) -> Vec<(String, String)> {
             vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())]
         }
+        fn memory_search(
+            &self,
+            q: crate::memory::Query,
+        ) -> BoxFut<Result<Vec<crate::memory::Hit>>> {
+            Box::pin(async move {
+                Ok(vec![crate::memory::Hit {
+                    id: 7,
+                    project: "/p".into(),
+                    kind: "decision".into(),
+                    title: format!("about {}", q.text),
+                    source: String::new(),
+                    created_at: 0,
+                    snippet: format!("limit {}", q.limit),
+                }])
+            })
+        }
     }
 
     async fn run(yaml: &str, host: Arc<FakeHost>) -> RunOutcome {
@@ -993,6 +1034,29 @@ output: "{{ steps.scan.echo.output }} / {{ steps.each.items.1.output }}"
         assert!(prompts[0].starts_with("bugs in src") && prompts[0].contains("```json"));
         assert!(prompts.iter().any(|p| p == "handle y #1"));
         assert!((out.cost - 0.01).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn memory_step_feeds_later_prompts() {
+        let t = tmp();
+        let host = FakeHost::new(vec![(true, "ok", 0.0)], t.path().into());
+        let out = run(
+            "name: w\nsteps:\n  - id: recall\n    memory: { search: \"cache design\", limit: 3 }\n  - id: use\n    prompt: \"Past: {{ steps.recall.output }} / {{ steps.recall.json.0.id }}\"\n",
+            host.clone(),
+        )
+        .await;
+        assert_eq!(out.status, "done", "{:?}", out.error);
+        let prompts = host.prompts.lock().unwrap();
+        assert!(
+            prompts[0].contains("[#7] decision · 1970-01-01 · about cache design"),
+            "{}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].contains("limit 3") && prompts[0].contains("/ 7"),
+            "{}",
+            prompts[0]
+        );
     }
 
     #[tokio::test]

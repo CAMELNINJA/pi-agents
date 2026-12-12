@@ -609,6 +609,57 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerTool({
+    name: "memory",
+    label: "Memory",
+    description:
+      "Local project memory: past decisions, notes, finished agent reports and workflow outputs, with full-text search. " +
+      "action search (query; optional kinds, limit, all_projects) → best matches with ids; list → newest entries; get (id) → one entry in full; " +
+      "save (title, body; kind note|decision, default note) → stores an entry; forget (id) → deletes one. " +
+      "Kinds: note, decision, agent, workflow.",
+    promptSnippet: "memory: search or save local project memory (decisions, notes, earlier agent and workflow reports).",
+    parameters: Type.Object({
+      action: Type.String({ description: "search | list | get | save | forget" }),
+      query: Type.Optional(Type.String({ description: "search: words to look for" })),
+      kinds: Type.Optional(Type.Array(Type.String(), { description: "search/list: only these kinds" })),
+      limit: Type.Optional(Type.Number({ description: "search/list: max results (default 10, max 50)" })),
+      all_projects: Type.Optional(Type.Boolean({ description: "search/list: include other projects (trusted projects only)" })),
+      id: Type.Optional(Type.Number({ description: "get/forget: entry id" })),
+      title: Type.Optional(Type.String({ description: "save: one-line title" })),
+      body: Type.Optional(Type.String({ description: "save: the content (what, why, what was rejected)" })),
+      kind: Type.Optional(Type.String({ description: "save: note or decision" })),
+    }),
+    async execute(_toolCallId: string, params: Json) {
+      const c = ensureCore();
+      switch (params.action) {
+        case "search":
+        case "list": {
+          const r = await c.call(`memory_${params.action}`, {
+            query: params.query ?? "",
+            kinds: params.kinds,
+            limit: params.limit,
+            allProjects: params.all_projects,
+          });
+          return text(r.text || "No memories found.", { count: r.hits.length });
+        }
+        case "get": {
+          const e = await c.call("memory_get", { id: params.id });
+          return text(`# ${e.title}\n${e.kind} · ${new Date(e.createdAt).toISOString().slice(0, 10)}${e.source ? ` · ${e.source}` : ""}\n\n${e.body}`);
+        }
+        case "save": {
+          const r = await c.call("memory_save", { kind: params.kind, title: params.title ?? "", body: params.body ?? "" });
+          return text(`Saved memory #${r.id}.`);
+        }
+        case "forget": {
+          const r = await c.call("memory_forget", { id: params.id });
+          return text(r.removed ? `Forgot memory #${params.id}.` : `No memory #${params.id}.`);
+        }
+        default:
+          return { ...text(`unknown action ${params.action}`), isError: true };
+      }
+    },
+  });
+
   pi.registerCommand("workflow", {
     description: "Run a workflow: /workflow <name> [key=value ...]  (or /workflow resume <run-id>)",
     handler: async (args: string, ctx: Json) => {

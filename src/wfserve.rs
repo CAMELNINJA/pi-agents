@@ -8,8 +8,9 @@
 
 use crate::agents::GENERAL_PURPOSE;
 use crate::config;
+use crate::memory;
 use crate::registry::Status;
-use crate::server::{cap, new_id, Init, RunHooks, Shared, SpawnParams};
+use crate::server::{cap, new_id, with_memory, Init, RunHooks, Shared, SpawnParams};
 use crate::workflow::def::Workflow;
 use crate::workflow::discover::{self, Entry};
 use crate::workflow::engine::{AgentOut, AgentReq, BoxFut, Ctl, Engine, Host, UsageTap};
@@ -109,6 +110,28 @@ impl Host for SharedHost {
 
     fn shell_env(&self) -> Vec<(String, String)> {
         self.s.base_env(&self.init)
+    }
+
+    fn memory_search(&self, mut q: memory::Query) -> BoxFut<Result<Vec<memory::Hit>>> {
+        q.project = Some(memory::project_key(&self.init.project_cwd));
+        Box::pin(with_memory(move |m| m.search(&q)))
+    }
+}
+
+/// Memory title for a finished run: the workflow name and its main input.
+fn run_title(wf: &Workflow, inputs: &Value) -> String {
+    let text = |k: &String| {
+        inputs
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
+    let required = wf.inputs.iter().filter(|(_, d)| d.required).map(|(k, _)| k);
+    let main = required.chain(wf.inputs.keys()).find_map(text);
+    match main {
+        Some(t) => format!("{}: {t}", wf.name),
+        None => wf.name.clone(),
     }
 }
 
@@ -294,6 +317,13 @@ impl Shared {
         let engine = Arc::new(Engine::new(host, ctl, run_id.clone(), &wf, emit));
         let me = self.clone();
         let rid = run_id.clone();
+        let remember = self.config.memory_auto_index.then(|| memory::NewEntry {
+            project: memory::project_key(&init.project_cwd),
+            kind: "workflow".into(),
+            title: run_title(&wf, &inputs),
+            body: String::new(),
+            source: run_id.clone(),
+        });
         tokio::spawn(async move {
             let st = Arc::new(Mutex::new(st));
             let st2 = st.clone();
@@ -318,6 +348,14 @@ impl Shared {
             };
             state::prune_in(&state::runs_dir());
             me.workflows.lock().unwrap().remove(&rid);
+            if let Some(mut entry) = remember.filter(|_| final_state.status == "done") {
+                entry.body = outcome.output.clone();
+                if !entry.body.trim().is_empty() {
+                    if let Err(e) = with_memory(move |m| m.add(&entry)).await {
+                        eprintln!("pi-agents: cannot store workflow output in memory: {e:#}");
+                    }
+                }
+            }
 
             let mut kept = Vec::new();
             kept_worktrees(&Value::Object(final_state.steps.clone()), &mut kept);

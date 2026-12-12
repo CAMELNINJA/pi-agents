@@ -1,5 +1,6 @@
-//! Human-facing commands: ls, logs, tail, stop, review.
+//! Human-facing commands: ls, logs, tail, stop, review, memory.
 
+use crate::memory::{self, Memory};
 use crate::openrouter::{get_openrouter_api_key, OpenRouterClient};
 use crate::registry::{self, Record, Status};
 use crate::{config, rex, server};
@@ -233,5 +234,99 @@ pub async fn review(plan: Option<PathBuf>, extra: Vec<String>) -> Result<()> {
     if !status.success() {
         bail!("leaf exited with {status}");
     }
+    Ok(())
+}
+
+/// Which memory entries a CLI search or listing covers.
+#[derive(clap::Args)]
+pub struct MemoryFilter {
+    /// Include every project, not just the one containing the current directory.
+    #[arg(long)]
+    all_projects: bool,
+    /// Only these kinds (note, decision, agent, workflow); repeatable.
+    #[arg(long = "kind")]
+    kinds: Vec<String>,
+    #[arg(long, default_value_t = memory::DEFAULT_LIMIT)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+impl MemoryFilter {
+    fn project(&self) -> Result<Option<String>> {
+        for k in &self.kinds {
+            memory::check_kind(k)?;
+        }
+        Ok((!self.all_projects)
+            .then(|| memory::project_key(&std::env::current_dir().unwrap_or_default())))
+    }
+}
+
+fn print_hits(hits: &[memory::Hit], json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(hits)?);
+    } else if hits.is_empty() {
+        println!("No memories found.");
+    } else {
+        println!("{}", memory::format_hits(hits));
+    }
+    Ok(())
+}
+
+pub fn memory_search(query: &str, f: &MemoryFilter) -> Result<()> {
+    let q = memory::Query {
+        text: query.to_string(),
+        project: f.project()?,
+        kinds: f.kinds.clone(),
+        limit: f.limit,
+    };
+    print_hits(&Memory::open_default()?.search(&q)?, f.json)
+}
+
+pub fn memory_list(f: &MemoryFilter) -> Result<()> {
+    let project = f.project()?;
+    let hits = Memory::open_default()?.list(project.as_deref(), &f.kinds, f.limit)?;
+    print_hits(&hits, f.json)
+}
+
+pub fn memory_show(id: i64) -> Result<()> {
+    let e = Memory::open_default()?
+        .get(id)?
+        .ok_or_else(|| anyhow!("no memory with id {id}"))?;
+    println!("# {}\n", e.title);
+    println!(
+        "{} · {} · {}{}\n",
+        e.kind,
+        memory::date(e.created_at),
+        e.project,
+        if e.source.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", e.source)
+        }
+    );
+    println!("{}", e.body);
+    Ok(())
+}
+
+pub fn memory_save(title: &str, kind: &str) -> Result<()> {
+    let mut body = String::new();
+    std::io::stdin().read_to_string(&mut body)?;
+    let id = Memory::open_default()?.add(&memory::NewEntry {
+        project: memory::project_key(&std::env::current_dir()?),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        body,
+        source: String::new(),
+    })?;
+    println!("saved #{id}");
+    Ok(())
+}
+
+pub fn memory_forget(id: i64) -> Result<()> {
+    if !Memory::open_default()?.forget(id)? {
+        bail!("no memory with id {id}");
+    }
+    println!("forgot #{id}");
     Ok(())
 }

@@ -13,7 +13,7 @@ use crate::config::{self, Config};
 use crate::openrouter::{get_openrouter_api_key, OpenRouterBalance, OpenRouterClient};
 use crate::registry::{self, Record, Status, Usage};
 use crate::runner::{self, Progress, SessionArg};
-use crate::{fork, rex, security, worktree};
+use crate::{fork, memory, rex, security, worktree};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -108,6 +108,41 @@ pub(crate) struct RunHooks {
 struct SendParams {
     id: String,
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryParams {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    kinds: Vec<String>,
+    #[serde(default)]
+    limit: usize,
+    #[serde(default)]
+    all_projects: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemorySaveParams {
+    #[serde(default)]
+    kind: Option<String>,
+    title: String,
+    body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryIdParams {
+    id: i64,
+}
+
+/// Run a memory operation off the async threads (rusqlite is blocking).
+pub(crate) async fn with_memory<T: Send + 'static>(
+    f: impl FnOnce(memory::Memory) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || f(memory::Memory::open_default()?))
+        .await
+        .context("memory task panicked")?
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,7 +382,88 @@ impl Shared {
             "code_stop" => {
                 self.code_stop(serde_json::from_value(params).context("invalid code_stop params")?)
             }
+            "memory_search" | "memory_list" => {
+                let p: MemoryParams =
+                    serde_json::from_value(params).context("invalid memory params")?;
+                self.memory_query(method == "memory_search", p).await
+            }
+            "memory_save" => {
+                let p: MemorySaveParams =
+                    serde_json::from_value(params).context("invalid memory_save params")?;
+                let entry = memory::NewEntry {
+                    project: memory::project_key(&self.init()?.project_cwd),
+                    kind: p.kind.unwrap_or_else(|| "note".into()),
+                    title: p.title,
+                    body: p.body,
+                    source: String::new(),
+                };
+                let id = with_memory(move |m| m.add(&entry)).await?;
+                Ok(json!({ "id": id }))
+            }
+            "memory_get" => {
+                let p: MemoryIdParams = serde_json::from_value(params).context("invalid id")?;
+                let e = with_memory(move |m| m.get(p.id)).await?;
+                e.map(|e| json!(e))
+                    .ok_or_else(|| anyhow!("no memory with id {}", p.id))
+            }
+            "memory_forget" => {
+                let p: MemoryIdParams = serde_json::from_value(params).context("invalid id")?;
+                let removed = with_memory(move |m| m.forget(p.id)).await?;
+                Ok(json!({ "removed": removed }))
+            }
             other => bail!("unknown method: {other}"),
+        }
+    }
+
+    async fn memory_query(&self, search: bool, p: MemoryParams) -> Result<Value> {
+        for k in &p.kinds {
+            memory::check_kind(k)?;
+        }
+        let init = self.init()?;
+        // Other projects' memory is only readable from a trusted project, so a prompt
+        // injected by an untrusted repo cannot pull it into the conversation.
+        if p.all_projects && !init.project_trusted {
+            bail!("all_projects needs a trusted project; search this project's memory instead");
+        }
+        let project = (!p.all_projects).then(|| memory::project_key(&init.project_cwd));
+        let hits = with_memory(move |m| {
+            if search {
+                m.search(&memory::Query {
+                    text: p.query,
+                    project,
+                    kinds: p.kinds,
+                    limit: p.limit,
+                })
+            } else {
+                m.list(project.as_deref(), &p.kinds, p.limit)
+            }
+        })
+        .await?;
+        Ok(json!({ "hits": hits, "text": memory::format_hits(&hits) }))
+    }
+
+    /// Remember a finished top-level agent's report (workflow agents are `quiet`).
+    async fn index_report(&self, rec: &Record, hooks: &RunHooks, log: &Path) {
+        if hooks.quiet || !self.config.memory_auto_index || rec.status != Status::Done {
+            return;
+        }
+        let (Some(report), Ok(init)) = (rec.report.clone(), self.init()) else {
+            return;
+        };
+        let title = if rec.description.trim().is_empty() {
+            format!("{} report", rec.agent_type)
+        } else {
+            format!("{}: {}", rec.agent_type, rec.description.trim())
+        };
+        let entry = memory::NewEntry {
+            project: memory::project_key(&init.project_cwd),
+            kind: "agent".into(),
+            title,
+            body: report,
+            source: rec.id.clone(),
+        };
+        if let Err(e) = with_memory(move |m| m.add(&entry)).await {
+            registry::append_log(log, &format!("✗ memory: {e:#}"));
         }
     }
 
@@ -796,6 +912,7 @@ impl Shared {
             }
         }
         let _ = registry::save(&dir, &rec);
+        self.index_report(&rec, &hooks, &log).await;
         registry::append_log(
             &log,
             &match rec.status {

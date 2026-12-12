@@ -26,6 +26,7 @@ pi (main agent) ── extensions/shim.ts ── JSON lines over stdio ──▶
                                                                    ├─ spawns `pi --mode json -p` per subagent (runner.rs)
                                                                    ├─ workflow engine (workflow/)
                                                                    ├─ code mode: QuickJS sandbox (codemode.rs)
+                                                                   ├─ memory: SQLite FTS5 (memory.rs)
                                                                    └─ Rex panes running `pi-agents tail <id>` (rex.rs)
 ```
 
@@ -36,6 +37,8 @@ pi (main agent) ── extensions/shim.ts ── JSON lines over stdio ──▶
 **Subagent lifecycle.** `spawn` resolves the agent definition (`agents.rs`: bundled `agents/` → `~/.pi/agent/agents` → `<project>/.pi/agents` if trusted; flat frontmatter) and the model (`provider/model` is split by `split_model`). It can then take a fork snapshot (`fork.rs` copies the active branch of pi's JSONL session up to a leaf id) and create a worktree (`worktree.rs`, branch `pi-agents/<id>`). The child environment is filtered (`security.rs`) and the cwd is confined to the project. `runner.rs` runs `pi --mode json -p` with stdin closed (an open stdin can hang `pi -p`), parses the event stream, and writes progress to the log. `registry.rs` stores durable records and logs under `<state>/sessions/<parent session>/<id>.{json,log}`, which the CLI (`cli.rs`: `ls`/`logs`/`tail`/`stop`) and the Rex panes read.
 
 **Workflows** (`src/workflow/`). `def.rs` holds the YAML schema (unknown keys are errors). `discover.rs` does the lookup with later files overriding earlier ones: bundled `workflows/` → `~/.pi/agent/workflows` → `<repo>/.pi/workflows` if trusted. `template.rs` handles `{{ path }}` lookups only. `schema.rs` parses JSON answers and retries with repair prompts. `engine.rs` runs the steps (`prompt`/`run`/`parallel`/`foreach`, `loop.until`, budget). `state.rs` persists runs so `resume` can reuse finished steps. The engine is decoupled from the server through the `Host` trait. `wfserve.rs` implements `Host` on top of the normal spawn path, so workflow agents get the same agents, models, worktrees and panes as ordinary ones. Code mode (`codemode.rs`) uses that same `Host`.
+
+**Memory** (`memory.rs`). One SQLite file (`rusqlite` with bundled SQLite, FTS5) at `<state>/memory.db`, opened per operation inside `spawn_blocking` (`server::with_memory`). Entries are keyed by `memory::project_key` (git root). `server.rs` stores finished non-quiet agent reports (`index_report`), `wfserve.rs` stores `done` workflow outputs, and the `memory_*` protocol methods, the workflow `memory` step (`Host::memory_search`) and `pi-agents memory` read and write it. Keep `rusqlite` on a version whose dependency tree builds on the MSRV.
 
 **State and config.** `config.rs` reads `~/.pi/agent/pi-agents.json`, where every field is optional and invalid files fall back to defaults. `PI_CODING_AGENT_DIR` overrides `~/.pi/agent`, and `PI_AGENTS_STATE_DIR` overrides the state root; the tests use both to stay hermetic. `PI_AGENTS_REX_BIN` overrides the `rex` binary. Private directories are created with mode 0700 through `config::private_dir`.
 

@@ -23,3 +23,11 @@ Everything a tool returns stays in your context and is paid for again on every l
 - **`code`** runs a short JavaScript program over `read`/`grep`/`glob`/`ls`/`agents` in a sandbox and returns only what it prints or returns. Use it when the answer is an aggregate of many files (counts, lists of call sites, a table) or when you want several subagents' reports combined before you see them. For one known file or a single grep, use the normal tools.
 - Workflows are YAML files: bundled ones, `~/.pi/agent/workflows/`, and `<repo>/.pi/workflows/` (a repo's file overrides one with the same name). Only write or edit one when the user asks.
 
+## Memory
+
+The `memory` tool searches a local, per-project store of earlier decisions, notes, finished agent reports and workflow outputs. Agent reports and workflow outputs are stored automatically.
+
+- Before you design something non-trivial or make a decision that earlier work may have settled, run `memory` with `action: "search"`. Use `get` with an id to read an entry in full.
+- When the user and you settle a decision, save it with `action: "save"`, `kind: "decision"`: what was decided, why, and which alternatives were rejected. Use `kind: "note"` for other facts worth keeping.
+- Do not save what the code, git history or docs already record, and never save secrets.
+- For a challenged technical design and integration plan, run the `design-challenge` workflow. It reads memory itself.

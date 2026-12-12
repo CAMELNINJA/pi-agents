@@ -1,0 +1,145 @@
+name: design-challenge
+description: Architect and integrator draft a technical design and an integration plan; skeptic, ops-security and the integrator challenge them; the architect answers every objection and writes the final document. Past decisions from memory are taken into account.
+when_to_use: Before building a non-trivial feature or change, when the user wants a technical design and integration plan that has been challenged from several angles.
+inputs:
+  task:
+    description: What to build or change, with goals and constraints
+    required: true
+  context:
+    description: Optional extra context (links, requirements, constraints, files to look at)
+    default: ""
+budget:
+  max_usd: 3.0
+concurrency: 4
+steps:
+  - id: recall
+    memory:
+      search: "{{ inputs.task }}"
+      limit: 8
+    continue_on_error: true
+
+  - id: map
+    agent: explore
+    prompt: |
+      Task: {{ inputs.task }}
+      {{ inputs.context }}
+
+      Map the parts of this codebase the task touches: the files and modules involved and the
+      integration points (callers, configs, protocols, schemas, tests) a change would have to respect.
+    schema:
+      type: object
+      required: [files, integration_points]
+      properties:
+        files:
+          type: array
+          maxItems: 25
+          items:
+            type: object
+            required: [path, why]
+            properties:
+              path: { type: string }
+              why: { type: string }
+        integration_points:
+          type: array
+          maxItems: 25
+          items: { type: string }
+
+  - id: draft
+    parallel:
+      - id: design
+        agent: architect
+        prompt: |
+          Draft a technical design for this task.
+
+          Task: {{ inputs.task }}
+          {{ inputs.context }}
+
+          Code map from a first pass: {{ steps.map.json }}
+
+          Related past decisions and reports from memory (may be empty; respect them or say why not):
+          {{ steps.recall.output }}
+      - id: integration
+        agent: integrator
+        prompt: |
+          Draft an integration plan for this task: touch points, data and compatibility, order of work, rollback, verification.
+
+          Task: {{ inputs.task }}
+          {{ inputs.context }}
+
+          Code map from a first pass: {{ steps.map.json }}
+
+          Related past decisions and reports from memory (may be empty):
+          {{ steps.recall.output }}
+
+  - id: challenge
+    parallel:
+      - id: skeptic
+        agent: skeptic
+        prompt: &challenge |
+          Challenge this proposal for the task: {{ inputs.task }}
+
+          ## Technical design
+          {{ steps.draft.design.output }}
+
+          ## Integration plan
+          {{ steps.draft.integration.output }}
+
+          ## Past decisions from memory (may be empty)
+          {{ steps.recall.output }}
+
+          Report concrete objections only, most important first.
+        schema: &findings
+          type: object
+          required: [findings]
+          properties:
+            findings:
+              type: array
+              maxItems: 12
+              items:
+                type: object
+                required: [target, severity, issue, suggestion]
+                properties:
+                  target: { enum: [design, integration] }
+                  severity: { enum: [high, medium, low] }
+                  issue: { type: string }
+                  evidence: { type: string }
+                  suggestion: { type: string }
+      - id: ops
+        agent: ops-security
+        prompt: *challenge
+        schema: *findings
+      - id: fit
+        agent: integrator
+        prompt: |
+          The architect proposed this design for the task: {{ inputs.task }}
+
+          {{ steps.draft.design.output }}
+
+          Challenge it only from the integration side: callers it forgets, contracts it breaks,
+          migrations it skips, steps that cannot be rolled back, work it underestimates.
+        schema: *findings
+
+  - id: revise
+    agent: architect
+    prompt: |
+      Task: {{ inputs.task }}
+      {{ inputs.context }}
+
+      Your draft design:
+      {{ steps.draft.design.output }}
+
+      The integration plan:
+      {{ steps.draft.integration.output }}
+
+      Objections (JSON lists, one per reviewer):
+      - skeptic: {{ steps.challenge.skeptic.json.findings }}
+      - ops-security: {{ steps.challenge.ops.json.findings }}
+      - integrator on your design: {{ steps.challenge.fit.json.findings }}
+
+      Past decisions from memory (may be empty):
+      {{ steps.recall.output }}
+
+      Number the objections, check each against the code, and decide: accepted (say what changed) or
+      rejected (say why). Then write the final document with these sections: Technical design,
+      Integration plan, Decisions on objections, Rejected alternatives, Risks, Open questions.
+output: "{{ steps.revise.output }}"
