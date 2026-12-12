@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +59,7 @@ fn to_out(f: crate::server::Finished) -> AgentOut {
 impl Host for SharedHost {
     fn run_agent(&self, req: AgentReq, tap: UsageTap) -> BoxFut<Result<AgentOut>> {
         let s = self.s.clone();
+        let started = req.started.clone();
         Box::pin(async move {
             let p = SpawnParams {
                 description: req.description,
@@ -73,7 +75,10 @@ impl Host for SharedHost {
                 quiet: true,
                 usage_tap: Some(tap),
             };
-            let (_, rx) = s.spawn_agent(p, hooks).await?;
+            let (info, rx) = s.spawn_agent(p, hooks).await?;
+            if let (Some(st), Some(id)) = (started, info["id"].as_str()) {
+                let _ = st.send(id.to_string());
+            }
             Ok(to_out(
                 rx.await.context("agent task ended without a result")?,
             ))
@@ -191,6 +196,16 @@ impl Shared {
     }
 
     pub(crate) async fn run_workflow(self: &Arc<Self>, p: RunParams) -> Result<Value> {
+        Ok(self.start_workflow(p, false).await?.0)
+    }
+
+    /// Start a run. The receiver gets the `workflow_done` payload. `quiet` runs (started
+    /// from code mode) send no events to the shim.
+    pub(crate) async fn start_workflow(
+        self: &Arc<Self>,
+        p: RunParams,
+        quiet: bool,
+    ) -> Result<(Value, oneshot::Receiver<Value>)> {
         let init = self.init()?;
         let prior_state = match &p.resume {
             Some(id) => Some(state::load(id).ok_or_else(|| anyhow!("no workflow run {id}"))?),
@@ -271,8 +286,11 @@ impl Shared {
             .insert(run_id.clone(), ctl.clone());
         let out = self.out.clone();
         let emit = Arc::new(move |v: Value| {
-            let _ = out.send(v);
+            if !quiet {
+                let _ = out.send(v);
+            }
         });
+        let (done_tx, done_rx) = oneshot::channel();
         let engine = Arc::new(Engine::new(host, ctl, run_id.clone(), &wf, emit));
         let me = self.clone();
         let rid = run_id.clone();
@@ -321,7 +339,7 @@ impl Shared {
                     rid
                 ));
             }
-            let _ = me.out.send(json!({
+            let done = json!({
                 "event": "workflow_done",
                 "run": rid,
                 "workflow": final_state.workflow,
@@ -330,9 +348,13 @@ impl Shared {
                 "error": final_state.error,
                 "cost": final_state.cost,
                 "footer": footer(&final_state),
-            }));
+            });
+            if !quiet {
+                let _ = me.out.send(done.clone());
+            }
+            let _ = done_tx.send(done);
         });
-        Ok(json!({ "runId": run_id, "workflow": name }))
+        Ok((json!({ "runId": run_id, "workflow": name }), done_rx))
     }
 
     pub(crate) fn workflow_status(&self, p: RunIdParams) -> Result<Value> {
@@ -370,22 +392,16 @@ impl Shared {
         p: crate::codemode::CodeParams,
     ) -> Result<Value> {
         use crate::codemode::{self, Ops, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
-        use std::sync::atomic::AtomicBool;
         let init = self.init()?;
         if p.script.trim().is_empty() {
             bail!("script must not be empty");
         }
         let root = init.project_cwd.canonicalize()?;
         let cwd = crate::security::resolve_cwd(p.cwd.as_deref(), &init.project_cwd)?;
-        let cancel = Arc::new(AtomicBool::new(false));
         let run_id = p
             .run_id
             .clone()
             .unwrap_or_else(|| format!("code-{}", &new_id()[..8]));
-        self.code_runs
-            .lock()
-            .unwrap()
-            .insert(run_id.clone(), cancel.clone());
         let host: Arc<dyn Host> = Arc::new(SharedHost {
             s: self.clone(),
             init: init.clone(),
@@ -394,10 +410,17 @@ impl Shared {
             root,
             cwd,
             Some(host),
+            Some(Arc::new(SharedWorkflows(self.clone()))),
             tokio::runtime::Handle::current(),
             self.config.code_exec,
-            cancel,
         ));
+        if self.code_runs.lock().unwrap().contains_key(&run_id) {
+            bail!("code run {run_id} is already running");
+        }
+        self.code_runs
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), ops.clone());
         let timeout = std::time::Duration::from_millis(
             p.timeout_ms
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
@@ -414,14 +437,43 @@ impl Shared {
 
     pub(crate) fn code_stop(&self, p: RunIdParams) -> Result<Value> {
         let id = p.run_id.ok_or_else(|| anyhow!("runId is required"))?;
-        let flag = self
+        let ops = self
             .code_runs
             .lock()
             .unwrap()
             .get(&id)
             .cloned()
             .ok_or_else(|| anyhow!("code run {id} is not running"))?;
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        ops.stop();
         Ok(json!({ "runId": id, "stopping": true }))
+    }
+}
+
+/// Lets code mode start workflows through the normal run path.
+struct SharedWorkflows(Arc<Shared>);
+
+impl crate::codemode::WorkflowRunner for SharedWorkflows {
+    fn start(
+        &self,
+        name: String,
+        inputs: Map<String, Value>,
+    ) -> BoxFut<Result<(String, oneshot::Receiver<Value>)>> {
+        let s = self.0.clone();
+        Box::pin(async move {
+            let p = RunParams {
+                name: Some(name),
+                inputs: Some(inputs),
+                resume: None,
+            };
+            let (info, rx) = s.start_workflow(p, true).await?;
+            let id = info["runId"].as_str().unwrap_or("").to_string();
+            Ok((id, rx))
+        })
+    }
+
+    fn stop(&self, run_id: &str) {
+        let _ = self.0.workflow_stop(RunIdParams {
+            run_id: Some(run_id.to_string()),
+        });
     }
 }

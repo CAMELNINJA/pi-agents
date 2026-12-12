@@ -70,6 +70,19 @@ impl Server {
         }
     }
 
+    /// Send a request without waiting for its response.
+    fn send_raw(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        let line = json!({"id": id, "method": method, "params": params}).to_string() + "\n";
+        self.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(line.as_bytes())
+            .unwrap();
+        id
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next;
         self.next += 1;
@@ -536,4 +549,45 @@ fn code_mode_runs_scripts_with_host_functions() {
 
     let err = s.call("code_run", json!({"script": "  "})).unwrap_err();
     assert!(err.contains("empty"));
+}
+
+#[test]
+fn code_mode_runs_workflows_and_can_be_stopped() {
+    let (root, project) = setup();
+    write_workflow(
+        root.path(),
+        "w.yaml",
+        "name: w\ninputs: { word: { default: hi } }\nsteps:\n  - id: a\n    run: \"printf {{ inputs.word }}\"\n",
+    );
+    let mut s = Server::start(root.path());
+    init(&mut s, root.path(), &project);
+
+    let r = s
+        .call(
+            "code_run",
+            json!({"script": "const w = workflow('w', { word: 'from-code' }); return [w.status, w.output]"}),
+        )
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"], json!(["done", "from-code"]));
+    assert_eq!(r["stats"]["workflows"], 1);
+    // Runs started from code mode are quiet: the shim gets no workflow events.
+    assert!(!s
+        .stash
+        .iter()
+        .any(|v| v["event"].as_str().unwrap_or("").starts_with("workflow_")));
+
+    let pending = s.send_raw(
+        "code_run",
+        json!({"runId": "c1", "script": "agents([{ prompt: 'SLEEP long' }]); return 1"}),
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    let started = Instant::now();
+    s.call("code_stop", json!({"runId": "c1"})).unwrap();
+    let res = s.wait_for(|v| v.get("id") == Some(&json!(pending)));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(res["result"]["ok"], false, "{res}");
+    assert_eq!(res["result"]["error"], "stopped");
+    let err = s.call("code_stop", json!({"runId": "c1"})).unwrap_err();
+    assert!(err.contains("not running"));
 }

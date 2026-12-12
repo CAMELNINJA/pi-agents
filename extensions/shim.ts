@@ -572,6 +572,7 @@ export default function (pi: ExtensionAPI) {
       "read(path, {offset, limit}) → string; ls(path) → [{name, dir, size}]; glob(pattern, {path, max}) → [path]; " +
       "grep(regex | /re/i, {path, glob, max}) → [{file, line, text}] (respects .gitignore); " +
       "agent(prompt, {type, model, description}) → {ok, text, cost}; agents([{prompt, type}, ...]) → same, in parallel; " +
+      "workflow(name, inputs) → {runId, status, output, cost}; " +
       "exec(cmd, {timeout}) → {code, output} (only if enabled in config); print(...). " +
       "Use `return` for structured results. Paths are relative to the project. No network, no file writes: make edits with the normal tools.",
     promptSnippet: "code: run a JS script over read/grep/glob/agents; only its printed/returned result enters your context.",

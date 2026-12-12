@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, Semaphore};
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub type UsageTap = mpsc::UnboundedSender<(String, Usage)>;
+/// Receives an agent's id as soon as it has been started (before it reports usage).
+pub type StartTap = mpsc::UnboundedSender<String>;
 
 /// Bytes of shell output kept (the tail, where test failures usually are).
 pub const SHELL_OUTPUT_CAP: usize = 20 * 1024;
@@ -36,6 +38,8 @@ pub struct AgentReq {
     pub thinking: Option<String>,
     pub isolation: Option<String>,
     pub cwd: Option<String>,
+    /// The host sends the new agent's id here right after starting it.
+    pub started: Option<StartTap>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,16 +118,27 @@ impl Ctl {
                 .sum::<f64>()
     }
 
-    fn open_slot(self: &Arc<Self>) -> (usize, UsageTap) {
+    fn open_slot(self: &Arc<Self>, known: Option<String>) -> (usize, UsageTap, StartTap) {
         let idx = {
             let mut slots = self.slots.lock().unwrap();
             slots.push(Slot {
-                agent: None,
+                agent: known,
                 cost: 0.0,
                 done: false,
             });
             slots.len() - 1
         };
+        let (stx, mut srx) = mpsc::unbounded_channel::<String>();
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Some(agent) = srx.recv().await {
+                me.slots.lock().unwrap()[idx].agent = Some(agent.clone());
+                // Stopped or over budget between the gate and the start: stop it now.
+                if me.abort_reason().is_some() {
+                    me.host.stop_agent(&agent);
+                }
+            }
+        });
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, Usage)>();
         let me = self.clone();
         tokio::spawn(async move {
@@ -137,7 +152,7 @@ impl Ctl {
                 me.check_budget();
             }
         });
-        (idx, tx)
+        (idx, tx, stx)
     }
 
     fn close_slot(&self, idx: usize, cost: f64) {
@@ -601,11 +616,12 @@ impl Engine {
 
     async fn call(
         self: &Arc<Self>,
-        start: impl FnOnce(UsageTap) -> BoxFut<Result<AgentOut>>,
+        known_id: Option<String>,
+        start: impl FnOnce(UsageTap, StartTap) -> BoxFut<Result<AgentOut>>,
     ) -> Result<AgentOut> {
         self.ctl.gate()?;
-        let (slot, tap) = self.ctl.open_slot();
-        let res = start(tap).await;
+        let (slot, tap, started) = self.ctl.open_slot(known_id);
+        let res = start(tap, started).await;
         let cost = res.as_ref().map(|o| o.cost).unwrap_or(0.0);
         self.ctl.close_slot(slot, cost);
         self.ctl.check_budget();
@@ -631,9 +647,20 @@ impl Engine {
             thinking: step.thinking.clone(),
             isolation: step.isolation.clone().filter(|i| i != "none"),
             cwd: step.cwd.as_ref().map(|c| template::render(c, ctx)),
+            started: None,
         };
         let host = self.host.clone();
-        let out = self.call(move |tap| host.run_agent(req, tap)).await?;
+        let out = self
+            .call(None, move |tap, started| {
+                host.run_agent(
+                    AgentReq {
+                        started: Some(started),
+                        ..req
+                    },
+                    tap,
+                )
+            })
+            .await?;
         self.finish_agent(step, out).await
     }
 
@@ -646,7 +673,9 @@ impl Engine {
         let host = self.host.clone();
         let id = id.to_string();
         let out = self
-            .call(move |tap| host.resume_agent(id, message, tap))
+            .call(Some(id.clone()), move |tap, _| {
+                host.resume_agent(id, message, tap)
+            })
             .await?;
         self.finish_agent(step, out).await
     }
@@ -689,7 +718,9 @@ impl Engine {
                 let id = out.id.clone();
                 let msg = schema::repair_message(&errors);
                 out = self
-                    .call(move |tap| host.resume_agent(id, msg, tap))
+                    .call(Some(id.clone()), move |tap, _| {
+                        host.resume_agent(id, msg, tap)
+                    })
                     .await?;
                 cost += out.cost;
                 if !out.ok {
@@ -809,6 +840,7 @@ mod tests {
             prompt: String,
             tap: UsageTap,
             id: Option<String>,
+            started: Option<StartTap>,
         ) -> BoxFut<Result<AgentOut>> {
             self.prompts.lock().unwrap().push(prompt);
             let id = id.unwrap_or_else(|| format!("a{}", self.n.fetch_add(1, Ordering::SeqCst)));
@@ -820,6 +852,11 @@ mod tests {
                     .unwrap_or((true, "default".into(), 0.0));
             let delay = self.delay_ms;
             Box::pin(async move {
+                if let Some(st) = started {
+                    let _ = st.send(id.clone());
+                }
+                // Usage arrives only at the end, like a real first turn.
+                tokio::time::sleep(Duration::from_millis(delay)).await;
                 let _ = tap.send((
                     id.clone(),
                     Usage {
@@ -827,7 +864,6 @@ mod tests {
                         ..Default::default()
                     },
                 ));
-                tokio::time::sleep(Duration::from_millis(delay)).await;
                 Ok(AgentOut {
                     id,
                     ok,
@@ -842,7 +878,7 @@ mod tests {
 
     impl Host for FakeHost {
         fn run_agent(&self, req: AgentReq, tap: UsageTap) -> BoxFut<Result<AgentOut>> {
-            self.reply(req.prompt, tap, None)
+            self.reply(req.prompt, tap, None, req.started)
         }
         fn resume_agent(
             &self,
@@ -850,7 +886,7 @@ mod tests {
             message: String,
             tap: UsageTap,
         ) -> BoxFut<Result<AgentOut>> {
-            self.reply(message, tap, Some(id))
+            self.reply(message, tap, Some(id), None)
         }
         fn stop_agent(&self, id: &str) {
             self.stopped.lock().unwrap().push(id.to_string());
@@ -881,6 +917,34 @@ mod tests {
             Arc::new(|_| {}),
         ));
         engine.run(&wf, inputs, prior, |_, _| {}).await
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_agents_before_they_report_usage() {
+        let t = tmp();
+        let mut h = FakeHost::new(vec![(true, "slow", 0.0)], t.path().into());
+        Arc::get_mut(&mut h).unwrap().delay_ms = 400;
+        let wf =
+            def::parse("name: w\nsteps:\n  - id: one\n    prompt: p\n  - id: two\n    prompt: q\n")
+                .unwrap();
+        let ctl = Ctl::new(h.clone(), None, 0.0);
+        let engine = Arc::new(Engine::new(
+            h.clone(),
+            ctl.clone(),
+            "wf-test".into(),
+            &wf,
+            Arc::new(|_| {}),
+        ));
+        let task = {
+            let wf = wf.clone();
+            tokio::spawn(async move { engine.run(&wf, json!({}), Map::new(), |_, _| {}).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ctl.cancel();
+        let out = task.await.unwrap();
+        assert_eq!(h.stopped.lock().unwrap().clone(), vec!["a0".to_string()]);
+        assert_eq!(out.status, "stopped");
+        assert!(!out.steps.contains_key("two"));
     }
 
     fn tmp() -> tempfile::TempDir {

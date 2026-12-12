@@ -28,18 +28,9 @@ struct AuthKeyResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 struct AuthKeyData {
-    label: Option<String>,
     limit: Option<f64>,
     usage: Option<f64>,
     is_free_trial: Option<bool>,
-    #[serde(rename = "rate_limit")]
-    rate_limit: Option<RateLimit>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RateLimit {
-    requests: Option<u32>,
-    interval: Option<String>,
 }
 
 /// Cached OpenRouter balance information.
@@ -48,8 +39,11 @@ pub struct OpenRouterBalance {
     pub credits_remaining: Option<f64>,
     pub credits_used: Option<f64>,
     pub credits_limit: Option<f64>,
+    /// Only shown by `format_detailed` (not wired into any display yet).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub is_free_trial: Option<bool>,
     pub last_fetched: Option<Instant>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub error: Option<String>,
 }
 
@@ -66,12 +60,12 @@ impl OpenRouterBalance {
         if let (Some(remaining), Some(limit)) = (self.credits_remaining, self.credits_limit) {
             if limit > 0.0 {
                 let pct = (remaining / limit * 100.0).round() as u32;
-                return Some(format!("OR: ${:.2} ({}%)", remaining, pct));
+                return Some(format!("OR: ${remaining:.2} ({pct}%)"));
             }
-            return Some(format!("OR: ${:.2}", remaining));
+            return Some(format!("OR: ${remaining:.2}"));
         }
         if let Some(remaining) = self.credits_remaining {
-            return Some(format!("OR: ${:.2}", remaining));
+            return Some(format!("OR: ${remaining:.2}"));
         }
         if let Some(used) = self.credits_used {
             if let Some(limit) = self.credits_limit {
@@ -81,16 +75,17 @@ impl OpenRouterBalance {
                 } else {
                     0
                 };
-                return Some(format!("OR: ${:.2} ({}%)", remaining, pct));
+                return Some(format!("OR: ${remaining:.2} ({pct}%)"));
             }
         }
         None
     }
 
     /// Format a more detailed balance string for tooltips or logs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn format_detailed(&self) -> String {
         if let Some(err) = &self.error {
-            return format!("OR: error - {}", err);
+            return format!("OR: error - {err}");
         }
         match (
             self.credits_remaining,
@@ -120,8 +115,7 @@ impl OpenRouterBalance {
                     0
                 };
                 format!(
-                    "OpenRouter: ${:.2} remaining of ${:.2} ({}% left) • ${:.2} used",
-                    rem, lim, pct, used
+                    "OpenRouter: ${rem:.2} remaining of ${lim:.2} ({pct}% left) • ${used:.2} used"
                 )
             }
             (Some(rem), _, Some(lim), _) => {
@@ -130,9 +124,9 @@ impl OpenRouterBalance {
                 } else {
                     0
                 };
-                format!("OpenRouter: ${:.2} / ${:.2} ({}%)", rem, lim, pct)
+                format!("OpenRouter: ${rem:.2} / ${lim:.2} ({pct}%)")
             }
-            (Some(rem), _, _, _) => format!("OpenRouter: ${:.2}", rem),
+            (Some(rem), _, _, _) => format!("OpenRouter: ${rem:.2}"),
             _ => "OpenRouter: unknown".to_string(),
         }
     }
@@ -192,17 +186,15 @@ impl OpenRouterClient {
     async fn fetch_balance(&self) -> OpenRouterBalance {
         // Try the credits endpoint first
         match self.fetch_credits().await {
-            Ok(balance) => return balance,
+            Ok(balance) => balance,
             Err(e) => {
                 // Fall back to auth/key endpoint
                 match self.fetch_auth_key().await {
-                    Ok(balance) => return balance,
-                    Err(_) => {
-                        return OpenRouterBalance {
-                            error: Some(e.to_string()),
-                            ..Default::default()
-                        };
-                    }
+                    Ok(balance) => balance,
+                    Err(_) => OpenRouterBalance {
+                        error: Some(e.to_string()),
+                        ..Default::default()
+                    },
                 }
             }
         }

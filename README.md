@@ -127,10 +127,11 @@ return Object.entries(byFile).sort((a, b) => b[1] - a[1]).slice(0, 10);
 | `grep(regex, {path, glob, max})` | `[{file, line, text}]` |
 | `agent(prompt, {type, model, description})` | `{ok, status, text, cost}` |
 | `agents([{prompt, type}, ...])` | the same, run in parallel (up to 8) |
+| `workflow(name, inputs)` | `{runId, status, output, error, cost}` after the run finishes |
 | `exec(cmd, {timeout})` | `{code, output}`; only with `"codeExec": true` |
 | `print(...)` / `console.log` | adds to the output |
 
-There is no network and no file writing; edits go through pi's normal tools so they show up in the diff. Paths cannot leave the project. Limits: 60 s of execution by default (time spent waiting on agents or `exec` does not count), 256 MB of memory, 20 KiB each for output and result.
+There is no network and no file writing; edits go through pi's normal tools so they show up in the diff. Paths cannot leave the project. Stopping the tool call interrupts the script and stops the agents and workflow runs it started. Limits: 60 s of execution by default (time spent waiting on agents or `exec` does not count), 256 MB of memory, 20 KiB each for output and result.
 
 ## Agents
 

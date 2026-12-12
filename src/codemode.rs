@@ -10,18 +10,20 @@
 //!   grep(regex, {path, glob, max, ignoreCase}) → [{file, line, text}]
 //!   agent(prompt, {type, model, description, isolation}) → {id, ok, status, text, cost}
 //!   agents([{prompt, type, ...}, ...]) → same, run in parallel
+//!   workflow(name, inputs)             → {runId, status, output, cost, error}
 //!   exec(cmd, {timeout})               → {code, output}   (only with codeExec: true)
 //!   print(...values) / console.log
 //!
 //! Paths resolve inside the project; `..` or symlinks out of it are refused.
 
-use crate::workflow::engine::{run_shell, AgentReq, Host};
+use crate::workflow::engine::{run_shell, AgentReq, BoxFut, Host};
 use anyhow::{anyhow, bail, Result};
 use futures::future::join_all;
 use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +56,7 @@ pub struct Stats {
     pub globs: usize,
     pub agents: usize,
     pub execs: usize,
+    pub workflows: usize,
     pub cost: f64,
     pub truncated: bool,
 }
@@ -68,16 +71,32 @@ pub struct CodeResult {
     pub elapsed_ms: u64,
 }
 
+/// Starts named workflows for `workflow()`; implemented by the server.
+pub trait WorkflowRunner: Send + Sync + 'static {
+    /// Start a run: its id, and a receiver for the final result
+    /// (`{run, status, output, error, cost}`).
+    fn start(
+        &self,
+        name: String,
+        inputs: serde_json::Map<String, Value>,
+    ) -> BoxFut<Result<(String, tokio::sync::oneshot::Receiver<Value>)>>;
+    fn stop(&self, run_id: &str);
+}
+
 pub struct Ops {
     root: PathBuf,
     cwd: PathBuf,
     host: Option<Arc<dyn Host>>,
+    workflows: Option<Arc<dyn WorkflowRunner>>,
     handle: tokio::runtime::Handle,
     exec_enabled: bool,
     cancel: Arc<AtomicBool>,
     stats: Mutex<Stats>,
     /// Time spent waiting in host calls (agents, exec); not counted against the timeout.
     host_time: Mutex<Duration>,
+    /// Agents and workflow runs this script started that are still running.
+    live_agents: Arc<Mutex<HashSet<String>>>,
+    live_runs: Mutex<HashSet<String>>,
 }
 
 fn str_arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
@@ -101,20 +120,72 @@ impl Ops {
         root: PathBuf,
         cwd: PathBuf,
         host: Option<Arc<dyn Host>>,
+        workflows: Option<Arc<dyn WorkflowRunner>>,
         handle: tokio::runtime::Handle,
         exec_enabled: bool,
-        cancel: Arc<AtomicBool>,
     ) -> Self {
         Self {
             root,
             cwd,
             host,
+            workflows,
             handle,
             exec_enabled,
-            cancel,
+            cancel: Arc::new(AtomicBool::new(false)),
             stats: Mutex::new(Stats::default()),
             host_time: Mutex::new(Duration::ZERO),
+            live_agents: Arc::new(Mutex::new(HashSet::new())),
+            live_runs: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Interrupt the script and stop every agent and workflow run it started.
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(host) = &self.host {
+            for id in self.live_agents.lock().unwrap().iter() {
+                host.stop_agent(id);
+            }
+        }
+        if let Some(wf) = &self.workflows {
+            for id in self.live_runs.lock().unwrap().iter() {
+                wf.stop(id);
+            }
+        }
+    }
+
+    fn workflow(&self, args: &Value) -> Result<Value> {
+        let runner = self
+            .workflows
+            .clone()
+            .ok_or_else(|| anyhow!("workflows are not available here"))?;
+        let name = str_arg(args, "name")
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| anyhow!("workflow(name, inputs) needs a name"))?
+            .to_string();
+        let inputs = match args.get("inputs") {
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => bail!("workflow inputs must be an object"),
+        };
+        let (run_id, rx) = self.handle.block_on(runner.start(name, inputs))?;
+        self.live_runs.lock().unwrap().insert(run_id.clone());
+        if self.cancel.load(Ordering::SeqCst) {
+            runner.stop(&run_id);
+        }
+        let done = self.timed(|| self.handle.block_on(rx));
+        self.live_runs.lock().unwrap().remove(&run_id);
+        let done = done.map_err(|_| anyhow!("workflow {run_id} ended without a result"))?;
+        let mut st = self.stats.lock().unwrap();
+        st.workflows += 1;
+        st.cost += done.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+        Ok(json!({
+            "runId": run_id,
+            "status": done.get("status").cloned().unwrap_or(Value::Null),
+            "output": done.get("output").cloned().unwrap_or(Value::Null),
+            "error": done.get("error").cloned().unwrap_or(Value::Null),
+            "cost": done.get("cost").cloned().unwrap_or(Value::Null),
+        }))
     }
 
     /// A path from the script, resolved inside the project.
@@ -161,6 +232,7 @@ impl Ops {
                 Ok(Value::Array(self.agents(list)?))
             }
             "exec" => self.exec(&args),
+            "workflow" => self.workflow(&args),
             other => bail!("unknown host function {other}"),
         }
     }
@@ -344,12 +416,26 @@ impl Ops {
                 thinking: None,
                 isolation: str_arg(a, "isolation").map(str::to_string),
                 cwd: None,
+                started: None,
             });
         }
         self.stats.lock().unwrap().agents += reqs.len();
         let results = self.timed(|| {
-            self.handle.block_on(join_all(reqs.into_iter().map(|r| {
+            self.handle.block_on(join_all(reqs.into_iter().map(|mut r| {
                 let (tap, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                r.started = Some(stx);
+                let live = self.live_agents.clone();
+                let cancel = self.cancel.clone();
+                let h = host.clone();
+                self.handle.spawn(async move {
+                    if let Some(id) = srx.recv().await {
+                        live.lock().unwrap().insert(id.clone());
+                        if cancel.load(Ordering::SeqCst) {
+                            h.stop_agent(&id);
+                        }
+                    }
+                });
                 host.run_agent(r, tap)
             })))
         });
@@ -357,6 +443,7 @@ impl Ops {
         for r in results {
             match r {
                 Ok(o) => {
+                    self.live_agents.lock().unwrap().remove(&o.id);
                     self.stats.lock().unwrap().cost += o.cost;
                     out.push(json!({
                         "id": o.id, "ok": o.ok, "status": o.status, "text": o.text, "cost": o.cost,
@@ -409,6 +496,7 @@ globalThis.grep = (pattern, o) => __call("grep", Object.assign({ pattern: patter
 globalThis.agent = (prompt, o) => __call("agent", Object.assign({ prompt }, o || {}));
 globalThis.agents = (list) => __call("agents", { list });
 globalThis.exec = (cmd, o) => __call("exec", Object.assign({ cmd }, o || {}));
+globalThis.workflow = (name, inputs) => __call("workflow", { name, inputs: inputs || {} });
 "#;
 
 fn cap_bytes(s: &str, max: usize, stats: &mut Stats) -> String {
@@ -561,15 +649,31 @@ pub fn run(script: &str, ops: Arc<Ops>, timeout: Duration, output_cap: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::engine::{AgentOut, BoxFut, UsageTap};
+    use crate::workflow::engine::{AgentOut, UsageTap};
+    use std::sync::atomic::AtomicUsize;
 
-    struct EchoHost;
+    #[derive(Default)]
+    struct EchoHost {
+        n: AtomicUsize,
+        stopped: Mutex<Vec<String>>,
+        /// Agent run time in ms (default 200).
+        delay_ms: u64,
+    }
     impl Host for EchoHost {
         fn run_agent(&self, req: AgentReq, _tap: UsageTap) -> BoxFut<Result<AgentOut>> {
+            let id = format!("ag{}", self.n.fetch_add(1, Ordering::SeqCst));
+            let delay = if self.delay_ms == 0 {
+                200
+            } else {
+                self.delay_ms
+            };
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Some(st) = &req.started {
+                    let _ = st.send(id.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
                 Ok(AgentOut {
-                    id: "x".into(),
+                    id,
                     ok: true,
                     status: "done".into(),
                     text: format!("{}:{}", req.agent.unwrap_or_default(), req.prompt),
@@ -581,7 +685,9 @@ mod tests {
         fn resume_agent(&self, _: String, _: String, _: UsageTap) -> BoxFut<Result<AgentOut>> {
             unimplemented!()
         }
-        fn stop_agent(&self, _: &str) {}
+        fn stop_agent(&self, id: &str) {
+            self.stopped.lock().unwrap().push(id.to_string());
+        }
         fn project_dir(&self) -> PathBuf {
             PathBuf::from("/")
         }
@@ -614,16 +720,49 @@ mod tests {
         t
     }
 
-    async fn go(dir: &Path, script: &str, exec: bool, timeout_ms: u64) -> CodeResult {
+    struct FakeRunner {
+        stopped: Mutex<Vec<String>>,
+    }
+    impl WorkflowRunner for FakeRunner {
+        fn start(
+            &self,
+            name: String,
+            inputs: serde_json::Map<String, Value>,
+        ) -> BoxFut<Result<(String, tokio::sync::oneshot::Receiver<Value>)>> {
+            Box::pin(async move {
+                if name == "nope" {
+                    bail!("no workflow named \"nope\"");
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(json!({
+                    "status": "done",
+                    "output": format!("{name} with {}", Value::Object(inputs)),
+                    "cost": 0.25,
+                }));
+                Ok(("wf-1".to_string(), rx))
+            })
+        }
+        fn stop(&self, run_id: &str) {
+            self.stopped.lock().unwrap().push(run_id.to_string());
+        }
+    }
+
+    fn ops(dir: &Path, host: Arc<EchoHost>, exec: bool) -> Arc<Ops> {
         let root = dir.canonicalize().unwrap();
-        let ops = Arc::new(Ops::new(
+        Arc::new(Ops::new(
             root.clone(),
             root,
-            Some(Arc::new(EchoHost)),
+            Some(host),
+            Some(Arc::new(FakeRunner {
+                stopped: Mutex::new(vec![]),
+            })),
             tokio::runtime::Handle::current(),
             exec,
-            Arc::new(AtomicBool::new(false)),
-        ));
+        ))
+    }
+
+    async fn go(dir: &Path, script: &str, exec: bool, timeout_ms: u64) -> CodeResult {
+        let ops = ops(dir, Arc::new(EchoHost::default()), exec);
         let script = script.to_string();
         tokio::task::spawn_blocking(move || {
             run(&script, ops, Duration::from_millis(timeout_ms), 20 * 1024)
@@ -735,5 +874,61 @@ mod tests {
         assert!(r.ok);
         assert!(r.output.len() < 21 * 1024 && r.output.contains("truncated"));
         assert!(r.stats.truncated);
+    }
+
+    #[tokio::test]
+    async fn workflow_from_a_script() {
+        let t = project();
+        let r = go(
+            t.path(),
+            r#"
+            const w = workflow("review", { target: "HEAD~1" });
+            let err = "";
+            try { workflow("nope") } catch (e) { err = e.message }
+            return { w, err };
+            "#,
+            false,
+            5000,
+        )
+        .await;
+        assert!(r.ok, "{:?}", r.error);
+        assert_eq!(r.result["w"]["runId"], "wf-1");
+        assert_eq!(
+            r.result["w"]["output"],
+            "review with {\"target\":\"HEAD~1\"}"
+        );
+        assert!(r.result["err"]
+            .as_str()
+            .unwrap()
+            .contains("no workflow named"));
+        assert_eq!(r.stats.workflows, 1);
+        assert!((r.stats.cost - 0.25).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_script_and_stops_its_agents() {
+        let t = project();
+        let host = Arc::new(EchoHost {
+            delay_ms: 600,
+            ..Default::default()
+        });
+        let o = ops(t.path(), host.clone(), false);
+        let o2 = o.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            run(
+                "const r = agents([{prompt: 'a'}, {prompt: 'b'}]); while (true) {}",
+                o2,
+                Duration::from_secs(30),
+                1024,
+            )
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        o.stop();
+        let r = task.await.unwrap();
+        let mut stopped = host.stopped.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(stopped, vec!["ag0".to_string(), "ag1".to_string()]);
+        assert!(!r.ok);
+        assert_eq!(r.error.as_deref(), Some("stopped"));
     }
 }

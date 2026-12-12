@@ -127,7 +127,7 @@ pub(crate) struct Shared {
     /// Live workflow runs by run id.
     pub(crate) workflows: Mutex<HashMap<String, Arc<crate::workflow::engine::Ctl>>>,
     /// Running code mode scripts by caller run id → cancel flag.
-    pub(crate) code_runs: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    pub(crate) code_runs: Mutex<HashMap<String, Arc<crate::codemode::Ops>>>,
 }
 
 impl Usage {
@@ -195,12 +195,6 @@ pub fn start_openrouter_balance_refresh() -> Option<tokio::task::JoinHandle<()>>
 /// Get the current cached OpenRouter balance (synchronous, for use in status_line).
 fn get_cached_openrouter_balance() -> OpenRouterBalance {
     get_balance_cache().lock().unwrap().clone()
-}
-
-/// Update the cached OpenRouter balance from an async context.
-async fn update_openrouter_balance(client: &OpenRouterClient) {
-    let balance = client.get_balance().await;
-    *get_balance_cache().lock().unwrap() = balance;
 }
 
 /// Format a concise status line for a running agent (used in Rex panes).
@@ -901,8 +895,8 @@ impl Shared {
         for ctl in self.workflows.lock().unwrap().values() {
             ctl.cancel();
         }
-        for flag in self.code_runs.lock().unwrap().values() {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        for ops in self.code_runs.lock().unwrap().values() {
+            ops.stop();
         }
         for tx in self.running.lock().unwrap().values() {
             let _ = tx.send(true);
